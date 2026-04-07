@@ -1,0 +1,11 @@
+{
+  "total_scenes": 1,
+  "successful_scenes": 0,
+  "failed_scenes": [
+    {
+      "scene_id": "scene_001",
+      "error": "Scene generation failed after 3 attempts: 'MathematicalObject' object has no attribute 'get'"
+    }
+  ],
+  "output_directory": "/sessions/wizardly-relaxed-dirac/mnt/3B1B/test_output/test_trig_3pages/2026-04-04T02-24-40"
+}

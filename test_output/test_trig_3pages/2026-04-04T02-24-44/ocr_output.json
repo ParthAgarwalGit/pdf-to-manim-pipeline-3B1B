@@ -1,0 +1,227 @@
+{
+  "pdf_metadata": {
+    "filename": "test_trig_3pages.pdf",
+    "page_count": 3,
+    "file_size_bytes": 115070
+  },
+  "pages": [
+    {
+      "page_number": 1,
+      "text_blocks": [
+        {
+          "text": "TRIGONOMETRY NOTES   Lecture 1 Notes    TRIG001-01  TRIG001-02",
+          "bounding_box": {
+            "x": 72.0,
+            "y": 72.12236785888672,
+            "width": 320.3999938964844,
+            "height": 57.14160919189453
+          },
+          "reading_order": 0,
+          "confidence": 0.95
+        },
+        {
+          "text": "TRIG001-03  TRIG001-04",
+          "bounding_box": {
+            "x": 72.0,
+            "y": 400.02001953125,
+            "width": 459.5999755859375,
+            "height": 24.2039794921875
+          },
+          "reading_order": 1,
+          "confidence": 0.95
+        }
+      ],
+      "math_expressions": [],
+      "diagrams": [
+        {
+          "diagram_id": "diagram_1_1",
+          "bounding_box": {
+            "x": 72.0,
+            "y": 129.5999755859375,
+            "width": 216.72000122070312,
+            "height": 281.2799987792969
+          },
+          "diagram_type": "unknown",
+          "description": "Failed to extract description: Connection error.",
+          "visual_elements": [],
+          "confidence": 0.8
+        },
+        {
+          "diagram_id": "diagram_1_2",
+          "bounding_box": {
+            "x": 311.5199890136719,
+            "y": 129.5999755859375,
+            "width": 216.72000122070312,
+            "height": 281.2799987792969
+          },
+          "diagram_type": "unknown",
+          "description": "Failed to extract description: Connection error.",
+          "visual_elements": [],
+          "confidence": 0.8
+        },
+        {
+          "diagram_id": "diagram_1_3",
+          "bounding_box": {
+            "x": 72.0,
+            "y": 424.5599670410156,
+            "width": 216.72000122070312,
+            "height": 281.2799987792969
+          },
+          "diagram_type": "unknown",
+          "description": "Failed to extract description: Connection error.",
+          "visual_elements": [],
+          "confidence": 0.8
+        },
+        {
+          "diagram_id": "diagram_1_4",
+          "bounding_box": {
+            "x": 311.5199890136719,
+            "y": 424.5599670410156,
+            "width": 216.72000122070312,
+            "height": 281.2799987792969
+          },
+          "diagram_type": "unknown",
+          "description": "Failed to extract description: Connection error.",
+          "visual_elements": [],
+          "confidence": 0.8
+        }
+      ]
+    },
+    {
+      "page_number": 2,
+      "text_blocks": [
+        {
+          "text": "Lecture 1 Notes, Continued    TRIG001-05",
+          "bounding_box": {
+            "x": 72.0,
+            "y": 72.17997741699219,
+            "width": 310.55999755859375,
+            "height": 41.00397491455078
+          },
+          "reading_order": 0,
+          "confidence": 0.95
+        },
+        {
+          "text": "2",
+          "bounding_box": {
+            "x": 72.00001525878906,
+            "y": 742.5,
+            "width": 240.71998596191406,
+            "height": 27.083984375
+          },
+          "reading_order": 1,
+          "confidence": 0.95
+        }
+      ],
+      "math_expressions": [],
+      "diagrams": [
+        {
+          "diagram_id": "diagram_2_1",
+          "bounding_box": {
+            "x": 72.0,
+            "y": 113.280029296875,
+            "width": 216.72000122070312,
+            "height": 281.2799987792969
+          },
+          "diagram_type": "unknown",
+          "description": "Failed to extract description: Connection error.",
+          "visual_elements": [],
+          "confidence": 0.8
+        }
+      ]
+    },
+    {
+      "page_number": 3,
+      "text_blocks": [
+        {
+          "text": "Lecture 2 Notes    TRIG002-01  TRIG002-02",
+          "bounding_box": {
+            "x": 72.0,
+            "y": 72.17997741699219,
+            "width": 309.1199951171875,
+            "height": 41.00397491455078
+          },
+          "reading_order": 0,
+          "confidence": 0.95
+        },
+        {
+          "text": "TRIG002-03  TRIG002-04",
+          "bounding_box": {
+            "x": 72.0,
+            "y": 383.70001220703125,
+            "width": 459.5999755859375,
+            "height": 24.444000244140625
+          },
+          "reading_order": 1,
+          "confidence": 0.95
+        },
+        {
+          "text": "3",
+          "bounding_box": {
+            "x": 72.00001525878906,
+            "y": 742.5,
+            "width": 240.71998596191406,
+            "height": 27.083984375
+          },
+          "reading_order": 2,
+          "confidence": 0.95
+        }
+      ],
+      "math_expressions": [],
+      "diagrams": [
+        {
+          "diagram_id": "diagram_3_1",
+          "bounding_box": {
+            "x": 72.0,
+            "y": 113.280029296875,
+            "width": 216.72000122070312,
+            "height": 281.2799987792969
+          },
+          "diagram_type": "unknown",
+          "description": "Failed to extract description: Connection error.",
+          "visual_elements": [],
+          "confidence": 0.8
+        },
+        {
+          "diagram_id": "diagram_3_2",
+          "bounding_box": {
+            "x": 311.5199890136719,
+            "y": 113.280029296875,
+            "width": 216.72000122070312,
+            "height": 281.2799987792969
+          },
+          "diagram_type": "unknown",
+          "description": "Failed to extract description: Connection error.",
+          "visual_elements": [],
+          "confidence": 0.8
+        },
+        {
+          "diagram_id": "diagram_3_3",
+          "bounding_box": {
+            "x": 72.0,
+            "y": 408.4800109863281,
+            "width": 216.72000122070312,
+            "height": 281.2799987792969
+          },
+          "diagram_type": "unknown",
+          "description": "Failed to extract description: Connection error.",
+          "visual_elements": [],
+          "confidence": 0.8
+        },
+        {
+          "diagram_id": "diagram_3_4",
+          "bounding_box": {
+            "x": 311.5199890136719,
+            "y": 408.4800109863281,
+            "width": 216.72000122070312,
+            "height": 281.2799987792969
+          },
+          "diagram_type": "unknown",
+          "description": "Failed to extract description: Connection error.",
+          "visual_elements": [],
+          "confidence": 0.8
+        }
+      ]
+    }
+  ]
+}

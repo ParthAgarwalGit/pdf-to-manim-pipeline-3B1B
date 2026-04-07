@@ -60,10 +60,13 @@ ehthumbs.db
 Thumbs.db
 
 # Project specific
+.worktrees/
 output/
 *.log
 .env
 .env.local
+keys.env
+*.env
 *.pdf
 *.mp4
 *.mov

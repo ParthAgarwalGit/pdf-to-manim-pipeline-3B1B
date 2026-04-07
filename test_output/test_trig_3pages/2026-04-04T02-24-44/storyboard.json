@@ -1,0 +1,50 @@
+{
+  "pdf_metadata": {
+    "filename": "test_trig_3pages.pdf",
+    "page_count": 3
+  },
+  "configuration": {
+    "verbosity": "medium",
+    "depth": "introductory",
+    "audience": "undergraduate"
+  },
+  "concept_hierarchy": [
+    {
+      "concept_id": "concept_001",
+      "concept_name": "Introduction",
+      "dependencies": []
+    }
+  ],
+  "scenes": [
+    {
+      "scene_id": "scene_001",
+      "scene_index": 0,
+      "concept_id": "concept_001",
+      "narration": "Error generating narration for concept_001. Please check logs.",
+      "visual_intent": {
+        "mathematical_objects": [
+          {
+            "object_type": "equation",
+            "content": "f(x)=x^2",
+            "style": {
+              "color": "blue",
+              "position": "center"
+            }
+          }
+        ],
+        "transformations": [
+          {
+            "transformation_type": "fade_in",
+            "target_object": "obj_0",
+            "parameters": {},
+            "timing": 1.0
+          }
+        ],
+        "emphasis_points": []
+      },
+      "duration_estimate": 30.0,
+      "dependencies": [],
+      "difficulty_level": null
+    }
+  ]
+}

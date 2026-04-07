@@ -1,0 +1,41 @@
+{
+  "output_directory": "/sessions/wizardly-relaxed-dirac/mnt/3B1B/test_output/test_trig_3pages/2026-04-04T02-24-44",
+  "files": [
+    {
+      "path": "narration_script.txt",
+      "size_bytes": 485,
+      "type": "narration_script"
+    },
+    {
+      "path": "storyboard.json",
+      "size_bytes": 1151,
+      "type": "storyboard"
+    },
+    {
+      "path": "processing_report.json",
+      "size_bytes": 344,
+      "type": "report"
+    },
+    {
+      "path": "ocr_output.json",
+      "size_bytes": 6460,
+      "type": "ocr_output"
+    },
+    {
+      "path": "manifest.json",
+      "size_bytes": 867,
+      "type": "manifest"
+    }
+  ],
+  "timestamp": "2026-04-04T02:24:44.617229Z",
+  "status": "FAILURE",
+  "scene_success_rate": 0.0,
+  "total_scenes": 1,
+  "successful_scenes": 0,
+  "failed_scenes": [
+    {
+      "scene_id": "scene_001",
+      "error": "Scene generation failed after 3 attempts: 'MathematicalObject' object has no attribute 'get'"
+    }
+  ]
+}
