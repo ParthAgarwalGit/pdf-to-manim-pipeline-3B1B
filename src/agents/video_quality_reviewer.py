@@ -54,6 +54,7 @@ class VideoQualityReviewerInput(AgentInput):
         tts_output: Optional[List[Any]] = None,
         composition_output: Optional[Any] = None,
         final_video_path: Optional[str] = None,
+        final_video_expected: bool = True,
     ):
         self.storyboard = storyboard
         self.manifest = manifest
@@ -62,6 +63,9 @@ class VideoQualityReviewerInput(AgentInput):
         self.tts_output = tts_output or []
         self.composition_output = composition_output
         self.final_video_path = final_video_path
+        # When False, the "no final video" check is suppressed — e.g. when
+        # TTS is disabled and composition is intentionally skipped.
+        self.final_video_expected = final_video_expected
 
 
 class VideoQualityReviewerOutput(AgentOutput):
@@ -128,8 +132,11 @@ class VideoQualityReviewerAgent(Agent):
             )
         )
         findings.extend(self._review_layout_risk(code_by_scene))
+        findings.extend(self._review_helper_semantics(input_data.storyboard, code_by_scene))
 
-        if not final_video_path or not Path(final_video_path).exists():
+        if input_data.final_video_expected and (
+            not final_video_path or not Path(final_video_path).exists()
+        ):
             findings.append(
                 VideoQualityFinding(
                     issue="No final video artifact was produced.",
@@ -379,6 +386,103 @@ class VideoQualityReviewerAgent(Agent):
                 )
         return findings
 
+    def _review_helper_semantics(
+        self, storyboard: Any, code_by_scene: Dict[str, Any]
+    ) -> List[VideoQualityFinding]:
+        """Check that generated code uses the helper layer where expected.
+
+        Inspects each scene's ``scene_state_in`` / ``scene_state_out`` against
+        the generated code to detect cases where the generator used raw Manim
+        constructors instead of the reusable helper functions.
+
+        Returns a list of medium-severity findings; returns an empty list when
+        the storyboard or code are not available.
+        """
+        findings: List[VideoQualityFinding] = []
+        if storyboard is None:
+            return findings
+
+        for scene in getattr(storyboard, "scenes", []):
+            code_obj = code_by_scene.get(scene.scene_id)
+            if code_obj is None:
+                continue
+            source = code_obj.code
+
+            visual_intent = getattr(scene, "visual_intent", None)
+            if visual_intent is None:
+                continue
+
+            scene_state_in = getattr(visual_intent, "scene_state_in", None)
+            scene_state_out = getattr(visual_intent, "scene_state_out", None)
+
+            # ── Coordinate-system reuse check ──────────────────────────────
+            cs_in = getattr(scene_state_in, "coordinate_systems", {}) or {}
+            if cs_in and "create_coordinate_system" not in source:
+                findings.append(VideoQualityFinding(
+                    issue="A reusable coordinate system was redrawn without the helper-backed factory.",
+                    suspected_stage="animation_generator",
+                    severity="medium",
+                    scene_id=scene.scene_id,
+                    evidence=(
+                        "scene_state_in declares reusable coordinate systems, but generated code "
+                        "does not call create_coordinate_system(...)"
+                    ),
+                    suggested_fix=(
+                        "Reuse the prior coordinate system binding and build it through "
+                        "create_coordinate_system(...) only when first introduced."
+                    ),
+                    llm_direction=(
+                        f"Regenerate scene {scene.scene_id} so recurring axes or planes are "
+                        "created or reused through create_coordinate_system(...)."
+                    ),
+                ))
+
+            # ── Notation helper check ───────────────────────────────────────
+            nb_out = getattr(scene_state_out, "notation_bindings", {}) or {}
+            if nb_out and "create_notation" not in source:
+                findings.append(VideoQualityFinding(
+                    issue="Persistent notation was emitted without the notation helper.",
+                    suspected_stage="animation_generator",
+                    severity="medium",
+                    scene_id=scene.scene_id,
+                    evidence=(
+                        "scene_state_out exports notation bindings, but generated code "
+                        "does not call create_notation(...)"
+                    ),
+                    suggested_fix=(
+                        "Build persistent equations and symbolic labels through create_notation(...) "
+                        "so notation keys stay stable across retries."
+                    ),
+                    llm_direction=(
+                        f"Regenerate scene {scene.scene_id} so notation-bearing MathTex objects "
+                        "are created through create_notation(...)."
+                    ),
+                ))
+
+            # ── Character-role helper check ─────────────────────────────────
+            cr_out = getattr(scene_state_out, "character_roles", {}) or {}
+            if cr_out and "create_character_for_role" not in source:
+                findings.append(VideoQualityFinding(
+                    issue="Character-role continuity was emitted without the role-aware helper.",
+                    suspected_stage="animation_generator",
+                    severity="medium",
+                    scene_id=scene.scene_id,
+                    evidence=(
+                        "scene_state_out exports character roles, but generated code "
+                        "does not call create_character_for_role(...)"
+                    ),
+                    suggested_fix=(
+                        "Use create_character_for_role(...) so teacher and student roles "
+                        "stay deterministic across scenes."
+                    ),
+                    llm_direction=(
+                        f"Regenerate scene {scene.scene_id} so persistent character roles "
+                        "use create_character_for_role(...)."
+                    ),
+                ))
+
+        return findings
+
     def _guess_missing_video_stage(self, input_data: VideoQualityReviewerInput) -> str:
         composition_output = input_data.composition_output
         video_output = input_data.video_output
@@ -417,6 +521,7 @@ class VideoQualityReviewerAgent(Agent):
         )
 
     def _get_media_duration(self, file_path: str) -> float:
+        """Return duration in seconds, or -1.0 if detection fails."""
         try:
             result = subprocess.run(
                 [
@@ -430,5 +535,6 @@ class VideoQualityReviewerAgent(Agent):
                 timeout=10,
             )
             return float(result.stdout.strip())
-        except Exception:
-            return 0.0
+        except Exception as exc:
+            logger.warning("Duration detection failed for %s: %s", file_path, exc)
+            return -1.0
