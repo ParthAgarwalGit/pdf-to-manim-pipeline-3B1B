@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional
 from src.agents.base import Agent, AgentExecutionError, AgentInput, AgentOutput, BackoffStrategy, RetryPolicy
 from src.schemas.animation_code import AnimationCodeObject
 from src.schemas.scene_processing import SceneProcessingInput, SharedContext
+from src.utils.manim_engine_contract import build_animation_codegen_contract_prompt
 
 
 class AnimationGeneratorInput(AgentInput):
@@ -59,14 +60,11 @@ class AnimationGeneratorError(AgentOutput):
 class AnimationCodeGeneratorAgent(Agent):
     """Agent responsible for generating executable Manim animation code.
     
-    The Animation Code Generator:
-    - Parses scene specification (narration, visual_intent, duration)
-    - Parses shared context for concept definitions and visual style
-    - Generates Manim code for mathematical objects (MathTex, Axes, shapes)
-    - Generates Manim code for transformations (Transform, FadeIn, etc.)
-    - Validates generated code syntax using AST parser
-    - Formats code with consistent indentation
-    - Adds header comment with scene metadata
+    The Animation Code Generator acts as a scene compiler:
+    - It receives an engine-aware storyboard contract
+    - Maps canonical object families onto concrete Manim primitives
+    - Generates Scene.construct() code with explicit Mobject lifecycle
+    - Validates generated code syntax before persistence
     
     Note: This is a mock implementation. In production, this would use
     an LLM (GPT-4, Claude 3.5 Sonnet) with temperature=0 for code generation.
@@ -220,6 +218,7 @@ class AnimationCodeGeneratorAgent(Agent):
                 {
                     "type": obj.object_type,
                     "content": obj.content,
+                    "render_hint": getattr(obj, "render_hint", None),
                     "style": obj.style.model_dump(),
                 }
                 for obj in scene_spec.visual_intent.mathematical_objects
@@ -236,11 +235,15 @@ class AnimationCodeGeneratorAgent(Agent):
             ],
         }
 
+        engine_contract = build_animation_codegen_contract_prompt()
+
         # ── THE NARRATION-AWARE 3B1B SYSTEM PROMPT ───────────────────
         system_prompt = f"""You are an expert Manim Community v0.19 developer who creates
 3Blue1Brown-quality educational animations.
 
 CLASS NAME: {class_name}  (must inherit from Scene)
+
+{engine_contract}
 
 ═══════════════════════  DURATION  ═══════════════════════
 The narration is {word_count} words.  TTS will produce ~{target_duration}s of
@@ -297,8 +300,9 @@ RULES:
    anchored to the arc.  This keeps the angle annotation touching the shape.
 
 ═══════════════════════  PI CHARACTERS  ═══════════════════════
-For discussion-only narration beats (no equation or graph to show), use the
-pre-built Pi character helpers (already imported for you):
+If and only if the storyboard intent includes a `pi_creature` object or a
+PiCreature* render_hint, use the pre-built Pi character helpers (already
+imported for you):
 
     teacher = create_pi_teacher().shift(LEFT * 3)
     students = create_pi_students().shift(RIGHT * 3)
@@ -309,8 +313,8 @@ pre-built Pi character helpers (already imported for you):
     self.wait(3)
     self.play(FadeOut(bubble), FadeOut(teacher), FadeOut(students), run_time=1.0)
 
-Use this pattern whenever the narration discusses something abstract or
-conversational that has no natural equation/graph/shape to show.
+Use this pattern only when the storyboard explicitly asks for that helper beat.
+Do not invent helper objects that are not present in the visual intent.
 
 ═══════════════════════  STYLE  ═══════════════════════
 - Black background (default).  Use BLUE, YELLOW, GREEN, RED for emphasis.
@@ -446,11 +450,13 @@ Do NOT omit PDF content.  Do NOT replace it with unrelated content.
         clean = _re2.sub(r'^"""[\s\S]*?"""\s*', '', clean).strip()
         clean = _re2.sub(r"^'''[\s\S]*?'''\s*", '', clean).strip()
 
-        # Remove ALL import lines — imports are added by _format_code
+        # Remove ALL import lines — imports are added by _format_code so we
+        # don't want LLM-generated duplicates.
         lines = clean.split("\n")
-        lines = [l for l in lines if not l.strip().startswith("from manim import")
+        lines = [l for l in lines
+                 if not l.strip().startswith("from manim import")
                  and not l.strip().startswith("import manim")
-                 and not l.strip().startswith("from src.utils.pi_characters")]
+                 and not l.strip().startswith("from src.utils.")]
         clean = "\n".join(lines).strip()
 
         # ── Case A: full class already present ────────────────────
@@ -515,36 +521,68 @@ Do NOT omit PDF content.  Do NOT replace it with unrelated content.
                 obj_data = {
                     "object_type": getattr(obj, "object_type", "text"),
                     "content": getattr(obj, "content", ""),
+                    "render_hint": getattr(obj, "render_hint", None),
                     "style": getattr(obj, "style", {}),
                 }
 
             obj_type = obj_data.get("object_type", "text")
             content = obj_data.get("content", "")
+            render_hint = (obj_data.get("render_hint") or "").strip().lower()
             style = obj_data.get("style", {})
             if hasattr(style, "model_dump"):
                 style = style.model_dump()
-            color = style.get("color", colors.get("primary", "BLUE"))
+            color = style.get("color") or colors.get("primary") or "BLUE"
             
-            var_name = f"obj_{i}"
-            
+            var_name = self._object_var_name(obj_data, i)
+            notation_key = obj_data.get("notation_key")
+            notation_key_repr = repr(notation_key) if notation_key else "None"
+
             if obj_type == "equation":
-                # Generate MathTex for equations
+                # Use create_notation so the object carries a stable notation_key
                 latex = self._escape_latex(content)
-                code_lines.append(f'        {var_name} = MathTex(r"{latex}", color={color.upper()})')
-            
+                code_lines.append(
+                    f'        {var_name} = create_notation('
+                    f'tex=r"{latex}", notation_key={notation_key_repr}, color="{color.upper()}")'
+                )
+
             elif obj_type == "text":
-                code_lines.append(f'        {var_name} = Text("{content}", color={color.upper()})')
-            
-            elif obj_type == "axes":
-                code_lines.append(f'        {var_name} = Axes()')
-            
-            elif obj_type == "graph":
-                code_lines.append(f'        {var_name} = Axes()')
-                code_lines.append(f'        graph_{i} = {var_name}.plot(lambda x: x**2, color={color.upper()})')
-            
+                font_size = context.visual_style.font_size
+                code_lines.append(
+                    f'        {var_name} = create_text_label({content!r}, '
+                    f'color="{color.upper()}", font_size={font_size})'
+                )
+
+            elif obj_type in {"axes", "graph"}:
+                # Derive helper kind from coordinate_system_id or render_hint
+                cs_id = obj_data.get("coordinate_system_id") or ""
+                if cs_id:
+                    helper_kind = cs_id
+                elif render_hint in {"numberplane", "number_plane"}:
+                    helper_kind = "number_plane"
+                elif render_hint in {"complexplane", "complex_plane"}:
+                    helper_kind = "complex_plane"
+                else:
+                    helper_kind = "axes"
+                code_lines.append(
+                    f'        {var_name} = create_coordinate_system('
+                    f'kind="{helper_kind}", x_length=5.0, y_length=3.0)'
+                )
+                if obj_type == "graph":
+                    code_lines.append(
+                        f'        graph_{i} = plot_function_on_system('
+                        f'{var_name}, lambda x: x**2, color="{color.upper()}")'
+                    )
+
             elif obj_type == "geometric_shape":
-                # Parse shape from content
-                if "circle" in content.lower():
+                if render_hint == "arrow":
+                    code_lines.append(f'        {var_name} = Arrow(LEFT, RIGHT, color={color.upper()})')
+                elif render_hint == "line":
+                    code_lines.append(f'        {var_name} = Line(LEFT, RIGHT, color={color.upper()})')
+                elif render_hint == "arc":
+                    code_lines.append(f'        {var_name} = Arc(radius=1.0, angle=PI / 2, color={color.upper()})')
+                elif render_hint == "polygon" or "triangle" in content.lower():
+                    code_lines.append(f'        {var_name} = Polygon(LEFT, RIGHT, UP, color={color.upper()})')
+                elif "circle" in content.lower() or render_hint == "circle":
                     code_lines.append(f'        {var_name} = Circle(color={color.upper()})')
                 elif "square" in content.lower() or "rectangle" in content.lower():
                     code_lines.append(f'        {var_name} = Square(color={color.upper()})')
@@ -552,6 +590,13 @@ Do NOT omit PDF content.  Do NOT replace it with unrelated content.
                     code_lines.append(f'        {var_name} = Line(color={color.upper()})')
                 else:
                     code_lines.append(f'        {var_name} = Circle(color={color.upper()})')
+
+            elif obj_type == "pi_creature":
+                # Use role-aware helper; fall back to teacher if no role given
+                character_role = obj_data.get("character_role") or "teacher"
+                code_lines.append(
+                    f'        {var_name} = create_character_for_role("{character_role}")'
+                )
         
         return "\n".join(code_lines)
     
@@ -690,9 +735,27 @@ Generated: {datetime.now().isoformat()}
         """
         return [
             "from manim import *",
-            "from src.utils.pi_characters import create_pi_teacher, create_pi_students, create_speech_bubble",
+            "from src.utils.coordinate_system_helpers import attach_axis_labels, create_coordinate_system, plot_function_on_system",
+            "from src.utils.notation_helpers import create_notation, create_notation_transform_target, create_text_label",
+            "from src.utils.pi_characters import create_character_for_role, create_character_lineup, create_pi_teacher, create_pi_students, create_speech_bubble",
             "from src.utils.layout_tracker import LayoutTracker",
         ]
+
+    def _object_var_name(self, obj_data: dict, index: int) -> str:
+        """Derive a stable Python variable name from an object spec.
+
+        Prefers ``object_id`` when present so the name is stable across retries
+        and matches the storyboard's continuity identifiers.
+
+        Args:
+            obj_data: Object specification dict.
+            index: Fallback positional index.
+
+        Returns:
+            Valid Python identifier string.
+        """
+        raw = obj_data.get("object_id") or f"obj_{index}"
+        return re.sub(r"[^a-zA-Z0-9_]", "_", raw)
     
     def _get_class_name(self, scene_id: str) -> str:
         """Generate valid Python class name from scene_id.
@@ -730,20 +793,23 @@ Generated: {datetime.now().isoformat()}
         # 1. Replace double quotes with single quotes to avoid breaking the literal
         # 2. Handle trailing backslashes (can't end raw string with \)
         result = latex.replace('"', "'")
-        
+
         # If string ends with odd number of backslashes, add a space
         # to avoid syntax error in raw string
         if result.endswith('\\') and not result.endswith('\\\\'):
             result += ' '
-        
+
         return result
-    
-    # Missing method mock for fallback functionality
+
     def _mock_generate_code(self, scene_spec: Any, context: SharedContext) -> str:
-        """Fallback mock generator when API is unavailable"""
+        """Fallback mock generator when API is unavailable."""
         class_name = self._get_class_name(scene_spec.scene_id)
-        math_code = self._generate_mathematical_objects(scene_spec.visual_intent.mathematical_objects, context)
-        transform_code = self._generate_transformations(scene_spec.visual_intent.transformations, context)
+        math_code = self._generate_mathematical_objects(
+            scene_spec.visual_intent.mathematical_objects, context
+        )
+        transform_code = self._generate_transformations(
+            scene_spec.visual_intent.transformations, context
+        )
 
         body_blocks = [
             "        # MOCK GENERATION - API KEY NOT FOUND",
@@ -755,8 +821,10 @@ Generated: {datetime.now().isoformat()}
             body_blocks.append(transform_code)
         if len(body_blocks) == 2:
             body_blocks.append("        pass")
-        
-        return f"""class {class_name}(Scene):
-    def construct(self):
-{chr(10).join(body_blocks)}
-"""
+
+        return (
+            f"class {class_name}(Scene):\n"
+            f"    def construct(self):\n"
+            + "\n".join(body_blocks)
+            + "\n"
+        )

@@ -1,3 +1,6 @@
+import pytest
+manim = pytest.importorskip("manim")
+
 from src.utils.coordinate_system_helpers import (
     attach_axis_labels,
     create_coordinate_system,

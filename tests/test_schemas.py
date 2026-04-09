@@ -443,13 +443,35 @@ class TestStoryboard:
     
     def test_mathematical_object_valid_types(self):
         """Test all valid object types are accepted."""
-        valid_types = ['equation', 'graph', 'geometric_shape', 'axes', 'text']
+        valid_types = ['equation', 'graph', 'geometric_shape', 'axes', 'text', 'pi_creature']
         for obj_type in valid_types:
             obj = MathematicalObject(
                 object_type=obj_type,
                 content="test content"
             )
             assert obj.object_type == obj_type
+
+    def test_mathematical_object_aliases_normalize_to_canonical_types(self):
+        """Test common LLM aliases normalize into the canonical schema."""
+        obj = MathematicalObject(
+            object_type="pi_character",
+            content="Teacher beat",
+            render_hint="pi_creature_teacher",
+        )
+        assert obj.object_type == "pi_creature"
+        assert obj.render_hint == "PiCreatureTeacher"
+
+    def test_engine_contract_normalizes_broader_render_hints(self):
+        """Broader engine-backed render hints should normalize cleanly."""
+        obj = MathematicalObject(
+            object_id="axes_main",
+            object_role="shared_axes",
+            object_type="axes",
+            render_hint="complex_plane",
+            content="main coordinate frame",
+            style=ObjectStyle(),
+        )
+        assert obj.render_hint == "ComplexPlane"
     
     def test_mathematical_object_default_style(self):
         """Test that MathematicalObject style defaults to empty ObjectStyle."""
@@ -498,6 +520,18 @@ class TestStoryboard:
             timing=0.5
         )
         assert trans.parameters == {}
+
+    def test_transformation_accepts_engine_animation_aliases_but_normalizes_family(self):
+        """Engine-level animation aliases should normalize to canonical families."""
+        trans = Transformation(
+            transformation_type="ReplacementTransform",
+            source_object_id="eq_old",
+            target_object_id="eq_new",
+            continuity_action="transform",
+            beat_id="beat_001",
+            timing=1.0,
+        )
+        assert trans.transformation_type == "morph"
     
     def test_emphasis_point_negative_timestamp(self):
         """Test that negative timestamp raises error."""
@@ -940,7 +974,10 @@ class TestSceneProcessing:
         scene_spec = SceneSpec(
             scene_id="scene_001",
             narration="Test narration",
-            visual_intent={},
+            visual_intent={
+                "mathematical_objects": [],
+                "transformations": []
+            },
             duration_estimate=30.0
         )
         context = SharedContext()
@@ -1226,7 +1263,7 @@ class TestOutputManifest:
     def test_consistent_success_rate_accepted(self):
         """Test that consistent success rate is accepted."""
         from src.schemas.output_manifest import OutputFile
-        
+
         manifest = OutputManifest(
             output_directory="/path/to/output",
             files=[],
@@ -1238,11 +1275,11 @@ class TestOutputManifest:
             failed_scenes=[]
         )
         assert manifest.scene_success_rate == 0.7
-    
+
     def test_output_manifest_default_failed_scenes(self):
         """Test that failed_scenes defaults to empty list."""
         from src.schemas.output_manifest import OutputFile
-        
+
         manifest = OutputManifest(
             output_directory="/path/to/output",
             files=[],
@@ -1253,15 +1290,14 @@ class TestOutputManifest:
             successful_scenes=1
         )
         assert manifest.failed_scenes == []
-    
+
     def test_failed_scene_manifest_fields(self):
         """Test FailedSceneManifest has required fields."""
         from src.schemas.output_manifest import FailedSceneManifest
-        
+
         failed = FailedSceneManifest(
             scene_id="scene_001",
             error="Test error"
         )
         assert failed.scene_id == "scene_001"
         assert failed.error == "Test error"
-

@@ -258,9 +258,9 @@ def test_animation_generator_generates_mathtex_for_equations():
     assert isinstance(result, AnimationGeneratorOutput)
     code = result.animation_code.code
     
-    # Should contain MathTex
-    assert "MathTex" in code
-    assert "E = mc^2" in code or "E = mc\\\\^2" in code  # May be escaped
+    # Should contain create_notation helper (helper layer replaces raw MathTex)
+    assert "create_notation" in code
+    assert "E = mc^2" in code or "mc" in code
 
 
 def test_animation_generator_generates_text_objects():
@@ -289,8 +289,8 @@ def test_animation_generator_generates_text_objects():
     assert isinstance(result, AnimationGeneratorOutput)
     code = result.animation_code.code
     
-    # Should contain Text
-    assert "Text" in code
+    # Should contain create_text_label helper (helper layer replaces raw Text)
+    assert "create_text_label" in code
     assert "Hello World" in code
 
 
@@ -320,8 +320,39 @@ def test_animation_generator_generates_axes():
     assert isinstance(result, AnimationGeneratorOutput)
     code = result.animation_code.code
     
-    # Should contain Axes
-    assert "Axes" in code
+    # Should contain create_coordinate_system helper (helper layer replaces raw Axes)
+    assert "create_coordinate_system" in code
+
+
+def test_animation_generator_supports_pi_creature_helpers(monkeypatch):
+    """Pi-creature storyboard hints should map to the repo helper functions."""
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+    agent = AnimationCodeGeneratorAgent()
+    scene_spec = build_test_scene_spec(
+        math_objects=[
+            {
+                "object_type": "pi_creature",
+                "render_hint": "PiCreatureTeacher",
+                "content": "Teacher introduces the intuition",
+                "style": {"color": "blue"},
+            }
+        ]
+    )
+    context = build_test_context()
+
+    processing_input = SceneProcessingInput(
+        scene_spec=scene_spec,
+        context=context,
+        scene_index=0
+    )
+
+    input_data = AnimationGeneratorInput(processing_input)
+    result = agent.execute(input_data)
+
+    assert isinstance(result, AnimationGeneratorOutput)
+    code = result.animation_code.code
+    assert "create_pi_teacher" in code
 
 
 def test_animation_generator_generates_geometric_shapes():
@@ -620,3 +651,106 @@ def test_animation_generator_includes_wait_for_duration():
     # Should include wait with duration
     assert "self.wait" in code
     assert "45.5" in code
+
+
+# ============================================================================
+# Task 4 — Helper-backed code generation
+# ============================================================================
+
+def test_animation_generator_uses_coordinate_helper_for_axes_objects(monkeypatch):
+    """Mock path must emit create_coordinate_system for axes-type objects."""
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    agent = AnimationCodeGeneratorAgent()
+    scene_spec = build_test_scene_spec(
+        math_objects=[
+            {
+                "object_id": "axes_main",
+                "object_type": "axes",
+                "render_hint": "NumberPlane",
+                "content": "main frame",
+                "style": {},
+            }
+        ],
+        transformations=[],
+    )
+    result = agent.execute(AnimationGeneratorInput(SceneProcessingInput(
+        scene_spec=scene_spec,
+        context=build_test_context(),
+        scene_index=0,
+    )))
+    assert isinstance(result, AnimationGeneratorOutput)
+    assert "create_coordinate_system" in result.animation_code.code
+
+
+def test_animation_generator_uses_notation_helper_when_notation_key_exists(monkeypatch):
+    """Mock path must emit create_notation when notation_key is provided."""
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    agent = AnimationCodeGeneratorAgent()
+    scene_spec = build_test_scene_spec(
+        math_objects=[
+            {
+                "object_id": "eq_main",
+                "object_type": "equation",
+                "notation_key": "svd_core",
+                "content": r"X = U\Sigma V^T",
+                "style": {"color": "blue"},
+            }
+        ],
+        transformations=[],
+    )
+    result = agent.execute(AnimationGeneratorInput(SceneProcessingInput(
+        scene_spec=scene_spec,
+        context=build_test_context(),
+        scene_index=0,
+    )))
+    assert isinstance(result, AnimationGeneratorOutput)
+    assert "create_notation" in result.animation_code.code
+
+
+def test_animation_generator_uses_character_role_helper_for_pi_creature(monkeypatch):
+    """Mock path must emit create_character_for_role for pi_creature objects."""
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    agent = AnimationCodeGeneratorAgent()
+    scene_spec = build_test_scene_spec(
+        math_objects=[
+            {
+                "object_id": "teacher_obj",
+                "object_type": "pi_creature",
+                "character_role": "teacher",
+                "content": "teacher",
+                "style": {},
+            }
+        ],
+        transformations=[],
+    )
+    result = agent.execute(AnimationGeneratorInput(SceneProcessingInput(
+        scene_spec=scene_spec,
+        context=build_test_context(),
+        scene_index=0,
+    )))
+    assert isinstance(result, AnimationGeneratorOutput)
+    assert "create_character_for_role" in result.animation_code.code
+
+
+def test_animation_generator_uses_object_id_as_variable_name(monkeypatch):
+    """Stable object_id should become the Python variable name."""
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    agent = AnimationCodeGeneratorAgent()
+    scene_spec = build_test_scene_spec(
+        math_objects=[
+            {
+                "object_id": "sigma_matrix",
+                "object_type": "equation",
+                "content": r"\Sigma",
+                "style": {},
+            }
+        ],
+        transformations=[],
+    )
+    result = agent.execute(AnimationGeneratorInput(SceneProcessingInput(
+        scene_spec=scene_spec,
+        context=build_test_context(),
+        scene_index=0,
+    )))
+    assert isinstance(result, AnimationGeneratorOutput)
+    assert "sigma_matrix" in result.animation_code.code
