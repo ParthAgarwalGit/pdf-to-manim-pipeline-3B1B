@@ -367,3 +367,11 @@ class SceneControllerAgent(Agent):
                         # Store simple variable bindings (e.g., "x", "y", "f(x)")
                         if len(var_name) < 20:  # Reasonable variable name length
                             context.variable_bindings[var_name] = content
+
+        # Propagate helper-friendly continuity state from scene_state_out so
+        # subsequent scenes can reuse coordinate systems, notation, and characters
+        # without re-creating them from scratch.
+        scene_state_out = visual_intent.scene_state_out
+        context.coordinate_system_bindings.update(scene_state_out.coordinate_systems)
+        context.notation_registry.update(scene_state_out.notation_bindings)
+        context.character_registry.update(scene_state_out.character_roles)

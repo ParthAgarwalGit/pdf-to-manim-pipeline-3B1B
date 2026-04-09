@@ -484,3 +484,83 @@ def test_scene_controller_handles_empty_concept_id():
     # Should still succeed
     assert result.report.successful_scenes == 1
     assert len(result.report.failed_scenes) == 0
+
+
+# ============================================================================
+# Task 5 — Helper-friendly shared state across scenes
+# ============================================================================
+
+def test_scene_controller_exports_coordinate_system_bindings():
+    """scene_state_out coordinate_systems must propagate into shared_context."""
+    agent = SceneControllerAgent()
+    storyboard = build_test_storyboard(num_scenes=1)
+    storyboard.scenes[0].visual_intent.scene_state_out.coordinate_systems = {
+        "axes_main": "number_plane"
+    }
+    result = agent.execute(SceneControllerInput(
+        storyboard=storyboard,
+        output_directory="output/test",
+        animation_generator=None,
+    ))
+    assert result.shared_context.coordinate_system_bindings["axes_main"] == "number_plane"
+
+
+def test_scene_controller_exports_notation_bindings():
+    """scene_state_out notation_bindings must propagate into shared_context."""
+    agent = SceneControllerAgent()
+    storyboard = build_test_storyboard(num_scenes=1)
+    storyboard.scenes[0].visual_intent.scene_state_out.notation_bindings = {
+        "sigma": "eq_sigma"
+    }
+    result = agent.execute(SceneControllerInput(
+        storyboard=storyboard,
+        output_directory="output/test",
+        animation_generator=None,
+    ))
+    assert result.shared_context.notation_registry["sigma"] == "eq_sigma"
+
+
+def test_scene_controller_exports_character_roles():
+    """scene_state_out character_roles must propagate into shared_context."""
+    agent = SceneControllerAgent()
+    storyboard = build_test_storyboard(num_scenes=1)
+    storyboard.scenes[0].visual_intent.scene_state_out.character_roles = {
+        "teacher": "teacher_obj"
+    }
+    result = agent.execute(SceneControllerInput(
+        storyboard=storyboard,
+        output_directory="output/test",
+        animation_generator=None,
+    ))
+    assert result.shared_context.character_registry["teacher"] == "teacher_obj"
+
+
+def test_scene_controller_accumulates_bindings_across_scenes():
+    """Bindings from scene N must still be available when scene N+1 runs."""
+    agent = SceneControllerAgent()
+    storyboard = build_test_storyboard(num_scenes=2)
+    storyboard.scenes[0].visual_intent.scene_state_out.coordinate_systems = {
+        "shared_axes": "axes"
+    }
+    storyboard.scenes[1].visual_intent.scene_state_out.notation_bindings = {
+        "eq_main": "obj_0"
+    }
+    result = agent.execute(SceneControllerInput(
+        storyboard=storyboard,
+        output_directory="output/test",
+        animation_generator=None,
+    ))
+    # Both scenes contributed to the final shared context
+    assert result.shared_context.coordinate_system_bindings.get("shared_axes") == "axes"
+    assert result.shared_context.notation_registry.get("eq_main") == "obj_0"
+
+
+def test_shared_context_has_registry_fields():
+    """SharedContext must have coordinate, notation, and character registry fields."""
+    ctx = SharedContext()
+    assert hasattr(ctx, "coordinate_system_bindings")
+    assert hasattr(ctx, "notation_registry")
+    assert hasattr(ctx, "character_registry")
+    assert isinstance(ctx.coordinate_system_bindings, dict)
+    assert isinstance(ctx.notation_registry, dict)
+    assert isinstance(ctx.character_registry, dict)

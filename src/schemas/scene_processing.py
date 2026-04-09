@@ -30,11 +30,12 @@ class VisualStyle(BaseModel):
 class SharedContext(BaseModel):
     """
     Shared context propagated across scene processing.
-    
+
     Contains concept definitions, visual style, and variable bindings
-    accumulated from previous scenes.
+    accumulated from previous scenes, plus helper-friendly registries for
+    coordinate systems, notation objects, and character roles.
     """
-    
+
     concept_definitions: Dict[str, str] = Field(
         default_factory=dict,
         description="Mapping of concept_id to definition text"
@@ -46,6 +47,18 @@ class SharedContext(BaseModel):
     variable_bindings: Dict[str, str] = Field(
         default_factory=dict,
         description="Mapping of variable names to values or references"
+    )
+    coordinate_system_bindings: Dict[str, str] = Field(
+        default_factory=dict,
+        description="Map of coordinate_system_id to semantic kind (e.g. 'number_plane')"
+    )
+    notation_registry: Dict[str, str] = Field(
+        default_factory=dict,
+        description="Map of notation_key to object_id for stable notation reuse"
+    )
+    character_registry: Dict[str, str] = Field(
+        default_factory=dict,
+        description="Map of character_role to object_id for persistent Pi creatures"
     )
 
 
