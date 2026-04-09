@@ -2,13 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from manim import Axes, ComplexPlane, MathTex, NumberLine, NumberPlane, ThreeDAxes, VGroup
-
-
-# Manim's TeX-based labels expect the media directory structure to exist.
-Path("media/Tex").mkdir(parents=True, exist_ok=True)
 
 
 def create_coordinate_system(
