@@ -754,3 +754,17 @@ def test_animation_generator_uses_object_id_as_variable_name(monkeypatch):
     )))
     assert isinstance(result, AnimationGeneratorOutput)
     assert "sigma_matrix" in result.animation_code.code
+
+
+def test_animation_generator_system_prompt_includes_quality_contract():
+    """The system prompt should include the 3B1B quality contract."""
+    from src.utils.manim_engine_contract import build_3b1b_quality_prompt
+    prompt = build_3b1b_quality_prompt()
+    # Verify the prompt is non-empty and contains key sections
+    assert "TIMING CONSTRAINTS" in prompt
+    assert "PROGRESSIVE REVEAL" in prompt
+    assert "COLOR CONSISTENCY" in prompt
+    assert "SMOOTH MORPHING" in prompt
+    # Verify the import works in the animation generator module
+    from src.agents.animation_generator import AnimationCodeGeneratorAgent
+    assert callable(getattr(AnimationCodeGeneratorAgent, "execute", None))

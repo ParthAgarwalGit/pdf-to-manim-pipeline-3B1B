@@ -514,3 +514,165 @@ class TestHelperSemantics:
             if any(kw in f.issue.lower() for kw in ("coordinate system", "notation", "character"))
         ]
         assert len(helper_findings) == 0, f"Should not flag correct helper use: {helper_findings}"
+
+
+# ---------------------------------------------------------------------------
+# Helper for Part 3 tests
+# ---------------------------------------------------------------------------
+
+def _make_code_obj(scene_id: str, code: str) -> AnimationCodeObject:
+    from datetime import datetime
+    return AnimationCodeObject(
+        scene_id=scene_id,
+        code=code,
+        imports=["from manim import *"],
+        class_name=f"Scene_{scene_id}",
+        narration="Test narration.",
+        duration_estimate=10.0,
+        generation_timestamp=datetime.now(),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Part 3 Task 5: Pacing & Timing Tests
+# ---------------------------------------------------------------------------
+
+class TestAnimationPacingReview:
+    def test_flags_too_fast_write(self, tmp_path):
+        agent = VideoQualityReviewerAgent()
+        code = _make_code_obj("s1", 'self.play(Write(eq), run_time=0.2)\nself.wait(1.0)\n')
+        storyboard = _make_storyboard([_make_scene("s1")])
+        manifest = _make_manifest(tmp_path)
+        result = agent.execute(VideoQualityReviewerInput(
+            storyboard=storyboard,
+            manifest=manifest,
+            animation_code_objects=[code],
+            final_video_expected=False,
+        ))
+        timing_findings = [f for f in result.findings if "timing violation" in f.issue.lower()]
+        assert len(timing_findings) >= 1
+
+    def test_passes_correct_timing(self, tmp_path):
+        agent = VideoQualityReviewerAgent()
+        code = _make_code_obj("s1", 'self.play(Write(eq), run_time=2.0)\nself.wait(1.0)\nself.play(FadeIn(label), run_time=1.0)\nself.wait(0.5)\n')
+        storyboard = _make_storyboard([_make_scene("s1")])
+        manifest = _make_manifest(tmp_path)
+        result = agent.execute(VideoQualityReviewerInput(
+            storyboard=storyboard,
+            manifest=manifest,
+            animation_code_objects=[code],
+            final_video_expected=False,
+        ))
+        timing_findings = [f for f in result.findings if "timing violation" in f.issue.lower()]
+        assert len(timing_findings) == 0
+
+
+# ---------------------------------------------------------------------------
+# Part 3 Task 6: Progressive Reveal Tests
+# ---------------------------------------------------------------------------
+
+class TestProgressiveRevealReview:
+    def test_flags_complex_equation_in_one_shot(self, tmp_path):
+        agent = VideoQualityReviewerAgent()
+        code = _make_code_obj("s1", 'eq = MathTex(r"a + b + c + d = e + f")\nself.play(Write(eq))\nself.wait(1.0)\n')
+        storyboard = _make_storyboard([_make_scene("s1")])
+        manifest = _make_manifest(tmp_path)
+        result = agent.execute(VideoQualityReviewerInput(
+            storyboard=storyboard,
+            manifest=manifest,
+            animation_code_objects=[code],
+            final_video_expected=False,
+        ))
+        reveal_findings = [f for f in result.findings if "progressive" in f.issue.lower() or "one shot" in f.issue.lower()]
+        assert len(reveal_findings) >= 1
+
+    def test_passes_simple_equation(self, tmp_path):
+        agent = VideoQualityReviewerAgent()
+        code = _make_code_obj("s1", 'eq = MathTex(r"a = b")\nself.play(Write(eq))\nself.wait(1.0)\n')
+        storyboard = _make_storyboard([_make_scene("s1")])
+        manifest = _make_manifest(tmp_path)
+        result = agent.execute(VideoQualityReviewerInput(
+            storyboard=storyboard,
+            manifest=manifest,
+            animation_code_objects=[code],
+            final_video_expected=False,
+        ))
+        reveal_findings = [f for f in result.findings if "progressive" in f.issue.lower() or "one shot" in f.issue.lower()]
+        assert len(reveal_findings) == 0
+
+
+# ---------------------------------------------------------------------------
+# Part 3 Task 8: Anti-Pattern Detection Tests
+# ---------------------------------------------------------------------------
+
+class TestAntiPatternReview:
+    def test_flags_fadeout_fadein_pair(self, tmp_path):
+        agent = VideoQualityReviewerAgent()
+        code = _make_code_obj("s1", 'self.play(FadeOut(old_eq))\nself.play(FadeIn(new_eq))\nself.wait(1.0)\n')
+        storyboard = _make_storyboard([_make_scene("s1")])
+        manifest = _make_manifest(tmp_path)
+        result = agent.execute(VideoQualityReviewerInput(
+            storyboard=storyboard,
+            manifest=manifest,
+            animation_code_objects=[code],
+            final_video_expected=False,
+        ))
+        ap_findings = [f for f in result.findings if "FadeOut" in f.issue and "FadeIn" in f.issue]
+        assert len(ap_findings) >= 1
+
+    def test_flags_missing_wait_between_plays(self, tmp_path):
+        agent = VideoQualityReviewerAgent()
+        code = _make_code_obj("s1", 'self.play(Write(eq1), run_time=2.0)\nself.play(Write(eq2), run_time=2.0)\nself.wait(1.0)\n')
+        storyboard = _make_storyboard([_make_scene("s1")])
+        manifest = _make_manifest(tmp_path)
+        result = agent.execute(VideoQualityReviewerInput(
+            storyboard=storyboard,
+            manifest=manifest,
+            animation_code_objects=[code],
+            final_video_expected=False,
+        ))
+        wait_findings = [f for f in result.findings if "Missing self.wait()" in f.issue]
+        assert len(wait_findings) >= 1
+
+    def test_flags_text_wall(self, tmp_path):
+        agent = VideoQualityReviewerAgent()
+        code = _make_code_obj("s1",
+            't1 = Text("One")\nt2 = Text("Two")\nt3 = Text("Three")\n'
+            't4 = Text("Four")\nself.play(Write(t1))\nself.wait(0.5)\n'
+            'self.play(Write(t2))\nself.wait(0.5)\nself.play(Write(t3))\n'
+            'self.wait(0.5)\nself.play(Write(t4))\nself.wait(1.0)\n'
+        )
+        storyboard = _make_storyboard([_make_scene("s1")])
+        manifest = _make_manifest(tmp_path)
+        result = agent.execute(VideoQualityReviewerInput(
+            storyboard=storyboard,
+            manifest=manifest,
+            animation_code_objects=[code],
+            final_video_expected=False,
+        ))
+        wall_findings = [f for f in result.findings if "text wall" in f.issue.lower()]
+        assert len(wall_findings) >= 1
+
+    def test_passes_clean_code(self, tmp_path):
+        agent = VideoQualityReviewerAgent()
+        code = _make_code_obj("s1",
+            'eq = MathTex(r"a = b")\n'
+            'self.play(Write(eq), run_time=2.0)\n'
+            'self.wait(1.0)\n'
+            'eq2 = MathTex(r"b = c")\n'
+            'self.play(ReplacementTransform(eq, eq2), run_time=1.5)\n'
+            'self.wait(1.0)\n'
+        )
+        storyboard = _make_storyboard([_make_scene("s1")])
+        manifest = _make_manifest(tmp_path)
+        result = agent.execute(VideoQualityReviewerInput(
+            storyboard=storyboard,
+            manifest=manifest,
+            animation_code_objects=[code],
+            final_video_expected=False,
+        ))
+        anti_pattern_findings = [
+            f for f in result.findings
+            if "FadeOut" in f.issue or "text wall" in f.issue.lower()
+        ]
+        assert len(anti_pattern_findings) == 0

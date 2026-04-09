@@ -14,7 +14,103 @@ shape without importing `manimlib` at runtime.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Dict, Optional, Tuple
+
+
+# ---------------------------------------------------------------------------
+# 3Blue1Brown Timing Contract
+# ---------------------------------------------------------------------------
+# Maps animation families to (min_run_time, max_run_time) in seconds.
+# These come from studying 3B1B videos: equations appear at ~2s, fades at
+# ~0.5-1s, transforms at ~1-2s.  Violations are flagged by the reviewer.
+
+TIMING_CONTRACT: Dict[str, Tuple[float, float]] = {
+    # Introductory / creation animations
+    "Write": (1.0, 3.0),
+    "Create": (1.0, 2.5),
+    "ShowCreation": (1.0, 2.5),
+    "DrawBorderThenFill": (1.0, 2.5),
+    "GrowFromCenter": (0.5, 1.5),
+    "GrowArrow": (0.5, 1.5),
+    # Fade family
+    "FadeIn": (0.5, 1.5),
+    "FadeOut": (0.5, 1.5),
+    "FadeTransform": (0.8, 2.0),
+    "FadeTransformPieces": (0.8, 2.0),
+    # Transform / morph family
+    "Transform": (1.0, 2.5),
+    "ReplacementTransform": (1.0, 2.5),
+    "TransformFromCopy": (1.0, 2.5),
+    # Emphasis / highlight family
+    "Indicate": (0.5, 1.5),
+    "Flash": (0.3, 1.0),
+    "Circumscribe": (0.5, 1.5),
+    "FocusOn": (0.5, 1.5),
+    "Wiggle": (0.5, 1.5),
+    # Motion family
+    "MoveToTarget": (0.8, 2.0),
+    "MoveAlongPath": (1.0, 3.0),
+    "Rotate": (0.8, 2.0),
+    "ApplyWave": (0.8, 2.0),
+}
+
+# Minimum self.wait() durations (seconds)
+WAIT_CONTRACT = {
+    "between_animations": 0.5,      # Minimum pause between consecutive self.play()
+    "after_major_reveal": 1.0,      # After showing a key equation or concept
+    "scene_breathing_room": 0.3,    # Minimum wait at scene boundaries
+    "after_transform": 0.5,         # After a morph / ReplacementTransform
+}
+
+
+# ---------------------------------------------------------------------------
+# 3Blue1Brown Color Palette
+# ---------------------------------------------------------------------------
+# Derived from 3B1B's manimlib/constants.py and video analysis.
+# Names map to hex strings usable in Manim Community's ManimColor.
+
+THREE_BLUE_ONE_BROWN_PALETTE = {
+    # Core identity colors
+    "BLUE_D": "#1C758A",
+    "BLUE_C": "#29ABCA",
+    "BLUE_B": "#58C4DD",       # 3B1B signature blue
+    "BLUE_A": "#C7E9F1",
+    "TEAL_D": "#49A88F",
+    "TEAL_C": "#5CD0B3",
+    "GREEN_D": "#77B05D",
+    "GREEN_C": "#83C167",
+    "YELLOW_D": "#E8C11C",
+    "YELLOW_C": "#FFFF00",
+    "GOLD_D": "#C78D46",
+    "GOLD_C": "#E1A158",
+    "RED_D": "#CF5044",
+    "RED_C": "#FC6255",
+    "MAROON_D": "#94424F",
+    "MAROON_C": "#A24D61",
+    "PURPLE_D": "#644172",
+    "PURPLE_C": "#9A72AC",
+    # Semantic aliases used in 3B1B videos
+    "PRIMARY": "#58C4DD",          # main concept / equation
+    "SECONDARY": "#83C167",        # supporting concept
+    "ACCENT": "#FFFF00",           # highlight / emphasis
+    "WARNING": "#FC6255",          # error / contradiction
+    "BACKGROUND": "#1C1C1C",       # 3B1B dark background
+    "TEXT_DEFAULT": "#FFFFFF",      # default text color
+}
+
+# Ordered list for automatic variable-to-color assignment
+COLOR_CYCLE = [
+    "#58C4DD",  # BLUE_B
+    "#83C167",  # GREEN_C
+    "#FFFF00",  # YELLOW_C
+    "#FC6255",  # RED_C
+    "#9A72AC",  # PURPLE_C
+    "#E1A158",  # GOLD_C
+    "#5CD0B3",  # TEAL_C
+    "#A24D61",  # MAROON_C
+    "#29ABCA",  # BLUE_C
+    "#C78D46",  # GOLD_D
+]
 
 
 CANONICAL_OBJECT_TYPES = (
@@ -299,6 +395,64 @@ Allowed animation_hint values include: {animation_hints}
         preferred_helper_3=PREFERRED_HELPER_PATTERNS[2],
         animation_hints=animation_hints,
     )
+
+
+def build_3b1b_quality_prompt() -> str:
+    """Prompt block injecting 3B1B quality rules into code generation.
+
+    Covers timing constraints, progressive reveal, color consistency,
+    smooth morphing, and breathing room — the five pillars of 3B1B style.
+    """
+    timing_lines = []
+    for anim, (lo, hi) in sorted(TIMING_CONTRACT.items()):
+        timing_lines.append(f"  {anim}: {lo}–{hi}s")
+    timing_block = "\n".join(timing_lines)
+
+    wait_lines = []
+    for ctx, val in WAIT_CONTRACT.items():
+        wait_lines.append(f"  {ctx}: >= {val}s")
+    wait_block = "\n".join(wait_lines)
+
+    palette_lines = []
+    for name, hex_val in list(THREE_BLUE_ONE_BROWN_PALETTE.items())[:6]:
+        palette_lines.append(f"  {name}: {hex_val}")
+    palette_block = "\n".join(palette_lines)
+
+    return f"""
+3B1B QUALITY CONTRACT:
+
+1. TIMING CONSTRAINTS (run_time per animation):
+{timing_block}
+
+2. BREATHING ROOM (minimum self.wait() durations):
+{wait_block}
+- ALWAYS call self.wait() between consecutive self.play() calls.
+- After revealing a major equation or concept, wait >= 1.0s.
+
+3. PROGRESSIVE REVEAL:
+- NEVER Write() a complex equation (>3 terms) in a single shot.
+- Instead, build it up: show LHS first, then relation, then RHS.
+- Use progressive_write() helper or isolate sub-expressions and animate sequentially.
+- When updating an equation, use ReplacementTransform on the changed parts only.
+
+4. COLOR CONSISTENCY:
+- One mathematical variable = one color throughout the entire video.
+- Use the 3B1B palette for variable coloring:
+{palette_block}
+- Pass tex_to_color_map to MathTex for consistent variable coloring.
+- Never change a variable's color between scenes.
+
+5. SMOOTH MORPHING:
+- Prefer ReplacementTransform over FadeOut→FadeIn for equation updates.
+- When an equation evolves (e.g., simplification), morph the parts that change.
+- Use TransformFromCopy when showing a derivation step that keeps the original.
+
+6. ANTI-PATTERNS TO AVOID:
+- FadeOut immediately followed by FadeIn of a related object (use Transform instead).
+- Multiple self.play() calls with no self.wait() in between.
+- More than 3 Text objects visible simultaneously (creates a "text wall").
+- Creating a new Axes/NumberPlane when one is already active (reuse it).
+"""
 
 
 def build_animation_codegen_contract_prompt() -> str:

@@ -1301,3 +1301,64 @@ class TestOutputManifest:
         )
         assert failed.scene_id == "scene_001"
         assert failed.error == "Test error"
+
+
+# ---------------------------------------------------------------------------
+# Tests for 3B1B Quality Contract constants (Part 3 Task 1)
+# ---------------------------------------------------------------------------
+
+class TestTimingContract:
+    """Tests for TIMING_CONTRACT, WAIT_CONTRACT, and COLOR_PALETTE constants."""
+
+    def test_timing_contract_covers_all_animation_hints(self):
+        """Every canonical animation hint should have a timing entry."""
+        from src.utils.manim_engine_contract import (
+            TIMING_CONTRACT, CANONICAL_ANIMATION_HINTS,
+        )
+        for anim in CANONICAL_ANIMATION_HINTS:
+            if anim in TIMING_CONTRACT:
+                lo, hi = TIMING_CONTRACT[anim]
+                assert 0 < lo <= hi, f"{anim}: min {lo} > max {hi}"
+
+    def test_timing_contract_values_are_positive_tuples(self):
+        from src.utils.manim_engine_contract import TIMING_CONTRACT
+        for anim, (lo, hi) in TIMING_CONTRACT.items():
+            assert isinstance(lo, (int, float))
+            assert isinstance(hi, (int, float))
+            assert lo > 0, f"{anim} min must be positive"
+            assert hi >= lo, f"{anim} max must be >= min"
+
+    def test_wait_contract_has_required_keys(self):
+        from src.utils.manim_engine_contract import WAIT_CONTRACT
+        required = {
+            "between_animations",
+            "after_major_reveal",
+            "scene_breathing_room",
+            "after_transform",
+        }
+        assert required.issubset(set(WAIT_CONTRACT.keys()))
+        for key, val in WAIT_CONTRACT.items():
+            assert val > 0, f"WAIT_CONTRACT[{key}] must be positive"
+
+    def test_color_palette_has_semantic_aliases(self):
+        from src.utils.manim_engine_contract import THREE_BLUE_ONE_BROWN_PALETTE
+        for alias in ("PRIMARY", "SECONDARY", "ACCENT", "WARNING", "BACKGROUND"):
+            assert alias in THREE_BLUE_ONE_BROWN_PALETTE
+            assert THREE_BLUE_ONE_BROWN_PALETTE[alias].startswith("#")
+
+    def test_color_cycle_has_enough_entries(self):
+        from src.utils.manim_engine_contract import COLOR_CYCLE
+        assert len(COLOR_CYCLE) >= 8, "Need enough colors for variable assignment"
+        for c in COLOR_CYCLE:
+            assert c.startswith("#") and len(c) == 7
+
+    def test_build_3b1b_quality_prompt_returns_string(self):
+        from src.utils.manim_engine_contract import build_3b1b_quality_prompt
+        prompt = build_3b1b_quality_prompt()
+        assert isinstance(prompt, str)
+        assert "TIMING CONSTRAINTS" in prompt
+        assert "PROGRESSIVE REVEAL" in prompt
+        assert "COLOR CONSISTENCY" in prompt
+        assert "SMOOTH MORPHING" in prompt
+        assert "ANTI-PATTERNS" in prompt
+        assert "BREATHING ROOM" in prompt

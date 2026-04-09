@@ -60,6 +60,10 @@ class SharedContext(BaseModel):
         default_factory=dict,
         description="Map of character_role to object_id for persistent Pi creatures"
     )
+    color_bindings: Dict[str, str] = Field(
+        default_factory=dict,
+        description="Map of variable name to hex color for cross-scene color consistency"
+    )
 
 
 class SceneSpec(BaseModel):

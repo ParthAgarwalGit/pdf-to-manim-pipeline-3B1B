@@ -15,7 +15,10 @@ from typing import Any, Dict, List, Optional
 from src.agents.base import Agent, AgentExecutionError, AgentInput, AgentOutput, BackoffStrategy, RetryPolicy
 from src.schemas.animation_code import AnimationCodeObject
 from src.schemas.scene_processing import SceneProcessingInput, SharedContext
-from src.utils.manim_engine_contract import build_animation_codegen_contract_prompt
+from src.utils.manim_engine_contract import (
+    build_animation_codegen_contract_prompt,
+    build_3b1b_quality_prompt,
+)
 
 
 class AnimationGeneratorInput(AgentInput):
@@ -236,6 +239,7 @@ class AnimationCodeGeneratorAgent(Agent):
         }
 
         engine_contract = build_animation_codegen_contract_prompt()
+        quality_contract = build_3b1b_quality_prompt()
 
         # ── THE NARRATION-AWARE 3B1B SYSTEM PROMPT ───────────────────
         system_prompt = f"""You are an expert Manim Community v0.19 developer who creates
@@ -244,6 +248,8 @@ class AnimationCodeGeneratorAgent(Agent):
 CLASS NAME: {class_name}  (must inherit from Scene)
 
 {engine_contract}
+
+{quality_contract}
 
 ═══════════════════════  DURATION  ═══════════════════════
 The narration is {word_count} words.  TTS will produce ~{target_duration}s of

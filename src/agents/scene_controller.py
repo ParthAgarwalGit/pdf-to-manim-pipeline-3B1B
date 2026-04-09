@@ -375,3 +375,8 @@ class SceneControllerAgent(Agent):
         context.coordinate_system_bindings.update(scene_state_out.coordinate_systems)
         context.notation_registry.update(scene_state_out.notation_bindings)
         context.character_registry.update(scene_state_out.character_roles)
+        # Propagate color bindings for cross-scene color consistency
+        if hasattr(scene_state_out, "color_bindings"):
+            context.color_bindings.update(
+                getattr(scene_state_out, "color_bindings", {})
+            )
