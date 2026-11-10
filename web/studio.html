@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Grasp Studio — PDF to explainer series</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+<style>
+  :root{
+    --bg:#0A0D13; --bg2:#0C1017; --card:#11161F; --card2:#141A24;
+    --line:rgba(255,255,255,.08); --line2:rgba(255,255,255,.16);
+    --tx:#EAEEF5; --tx2:#9BA7B8; --tx3:#6A7789;
+    --acc:#5B8CFF; --acc2:#88AAff; --glow:rgba(91,140,255,.20); --warm:#F0B45E;
+    --ok:#4ecb71; --max:1120px; --r:14px;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html{scroll-behavior:smooth}
+  body{background:var(--bg);color:var(--tx);font-family:'Inter',system-ui,-apple-system,Segoe UI,Roboto,sans-serif;line-height:1.6;-webkit-font-smoothing:antialiased;overflow-x:hidden}
+  a{color:inherit;text-decoration:none}
+  .wrap{max-width:var(--max);margin:0 auto;padding:0 24px}
+  .mono{font-family:'JetBrains Mono',ui-monospace,monospace}
+  .eyebrow{font-size:12.5px;letter-spacing:.14em;text-transform:uppercase;color:var(--acc2);font-weight:600}
+  h1,h2,h3{letter-spacing:-.02em;line-height:1.14;font-weight:700}
+  h1{font-size:clamp(30px,4.6vw,50px);overflow-wrap:break-word}
+  h2{font-size:clamp(23px,3vw,34px)}
+  .sub{color:var(--tx2);font-size:clamp(15px,1.5vw,18px);max-width:52ch}
+  .btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;font-weight:600;font-size:15px;padding:12px 22px;border-radius:11px;border:1px solid transparent;cursor:pointer;transition:.18s ease;white-space:nowrap;font-family:inherit}
+  .btn-primary{background:var(--acc);color:#08101f}
+  .btn-primary:hover{background:var(--acc2);transform:translateY(-1px)}
+  .btn-primary:disabled{opacity:.5;cursor:not-allowed;transform:none}
+  .btn-ghost{background:transparent;border-color:var(--line2);color:var(--tx)}
+  .btn-ghost:hover{border-color:var(--tx2);background:rgba(255,255,255,.03)}
+  .btn svg{width:16px;height:16px}
+
+  header{position:sticky;top:0;z-index:50;backdrop-filter:blur(12px);background:rgba(10,13,19,.72);border-bottom:1px solid var(--line)}
+  nav{display:flex;align-items:center;justify-content:space-between;height:64px}
+  .logo{display:flex;align-items:center;gap:10px;font-weight:700;font-size:17px}
+  .logo svg{width:26px;height:26px}
+  .navlinks{display:flex;align-items:center;gap:28px}
+  .navlinks a{color:var(--tx2);font-size:14.5px;font-weight:500}
+  .navlinks a:hover{color:var(--tx)}
+  @media(max-width:760px){.navtext{display:none}}
+  .navtext{display:flex;gap:28px;align-items:center}
+
+  .hero{position:relative;padding:64px 0 26px;overflow:hidden}
+  .hero::before{content:"";position:absolute;top:-160px;left:50%;transform:translateX(-50%);width:900px;height:480px;background:radial-gradient(ellipse at center,var(--glow),transparent 65%);pointer-events:none;filter:blur(10px)}
+  .hero .inner{position:relative}
+  .hero h1{margin:16px 0 16px}
+  .pill{display:inline-flex;align-items:center;gap:8px;background:rgba(91,140,255,.10);border:1px solid var(--line);color:var(--acc2);font-size:12.5px;font-weight:600;padding:6px 12px;border-radius:999px}
+  .pill .d{width:7px;height:7px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px rgba(78,203,113,.18)}
+
+  section{padding:40px 0}
+  .section-head{margin-bottom:26px}
+  .section-head h2{margin:8px 0}
+  .section-head p{color:var(--tx2);font-size:16px}
+
+  /* studio */
+  .studio{display:grid;grid-template-columns:1fr;gap:20px}
+  .panel{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:26px}
+  .drop{border:1.5px dashed var(--line2);border-radius:12px;background:var(--bg2);padding:26px;text-align:center;cursor:pointer;transition:.18s;display:block}
+  .drop:hover{border-color:var(--acc);background:rgba(91,140,255,.05)}
+  .drop.has{border-style:solid;border-color:var(--acc)}
+  .drop i{display:block;font-size:26px;color:var(--acc2);margin-bottom:8px}
+  .drop .t{font-weight:600;font-size:15px}
+  .drop .s{color:var(--tx3);font-size:13px;margin-top:4px}
+  .drop input{display:none}
+  .controls{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin:18px 0}
+  .controls label{display:block;font-size:12.5px;color:var(--tx2);margin-bottom:6px;font-weight:500}
+  select{width:100%;background:var(--bg2);color:var(--tx);border:1px solid var(--line2);border-radius:10px;padding:10px 12px;font-family:inherit;font-size:14px;cursor:pointer}
+  select:focus{outline:none;border-color:var(--acc)}
+  .runbtn{width:100%}
+  @media(max-width:620px){.controls{grid-template-columns:1fr}}
+
+  /* progress */
+  #progress{display:none}
+  .stepper{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:22px}
+  .step{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--tx3);background:var(--bg2);border:1px solid var(--line);border-radius:999px;padding:5px 11px 5px 8px}
+  .step .b{width:8px;height:8px;border-radius:50%;background:var(--tx3);flex:none}
+  .step.done{color:var(--tx2)}.step.done .b{background:var(--ok)}
+  .step.active{color:var(--acc2);border-color:rgba(91,140,255,.5)}
+  .step.active .b{background:var(--acc);box-shadow:0 0 0 3px rgba(91,140,255,.25);animation:pulse 1.4s infinite}
+  @keyframes pulse{0%,100%{box-shadow:0 0 0 3px rgba(91,140,255,.25)}50%{box-shadow:0 0 0 6px rgba(91,140,255,.08)}}
+  .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:20px}
+  .stat{background:var(--bg2);border-radius:12px;padding:14px 16px}
+  .stat .k{font-size:12px;color:var(--tx3)}
+  .stat .v{font-size:20px;font-weight:600;margin-top:3px;font-variant-numeric:tabular-nums}
+  .stat .v.mono{font-family:'JetBrains Mono',monospace;font-size:18px}
+  @media(max-width:620px){.stats{grid-template-columns:repeat(2,1fr)}}
+  .curstage{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:8px;font-size:14px}
+  .curstage b{color:var(--tx);font-weight:600}
+  .curstage .eta{color:var(--acc2);font-size:13px}
+  .bar{height:9px;background:var(--bg2);border-radius:999px;overflow:hidden;border:1px solid var(--line)}
+  .bar>i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--acc),var(--acc2));border-radius:999px;transition:width .6s ease}
+  .logtail{margin-top:18px;background:#080b11;border:1px solid var(--line);border-radius:10px;padding:12px 14px;font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--tx2);max-height:160px;overflow:auto}
+  .logtail div{padding:2px 0;white-space:nowrap}
+  .note{font-size:12.5px;color:var(--tx3);margin-top:12px}
+  #result{display:none;margin-top:20px}
+  #result video{width:100%;border-radius:12px;border:1px solid var(--line);background:#000}
+  .errbox{display:none;margin-top:16px;background:rgba(226,75,74,.08);border:1px solid rgba(226,75,74,.4);color:#f0a3a3;border-radius:10px;padding:12px 14px;font-size:14px}
+
+  /* gallery */
+  .gallery{display:grid;grid-template-columns:repeat(3,1fr);gap:18px}
+  @media(max-width:820px){.gallery{grid-template-columns:1fr}}
+  .gcard{background:var(--card);border:1px solid var(--line);border-radius:14px;overflow:hidden;transition:.2s;cursor:pointer}
+  .gcard:hover{border-color:var(--line2);transform:translateY(-2px)}
+  .gposter{position:relative;aspect-ratio:16/9;background:linear-gradient(160deg,#141b28,#0b0f16);display:flex;align-items:center;justify-content:center;border-bottom:1px solid var(--line)}
+  .gposter .play{width:52px;height:52px;border-radius:50%;background:rgba(91,140,255,.16);border:1px solid rgba(91,140,255,.4);display:flex;align-items:center;justify-content:center;color:var(--acc2)}
+  .gposter .play i{font-size:22px;margin-left:3px}
+  .gposter .dur{position:absolute;bottom:10px;right:10px;background:rgba(0,0,0,.6);color:#fff;font-size:12px;padding:3px 8px;border-radius:6px;font-family:'JetBrains Mono',monospace}
+  .gposter .latest{position:absolute;top:10px;left:10px;background:var(--acc);color:#08101f;font-size:11px;font-weight:600;padding:4px 9px;border-radius:6px}
+  .gmeta{padding:14px 16px}
+  .gmeta .t{font-weight:600;font-size:15px}
+  .gmeta .s{color:var(--tx3);font-size:13px;margin-top:2px}
+
+  /* modal */
+  #modal{display:none;position:fixed;inset:0;z-index:100;background:rgba(6,9,14,.86);backdrop-filter:blur(6px);align-items:center;justify-content:center;padding:24px}
+  #modal.open{display:flex}
+  .mbox{width:min(960px,100%);background:var(--card);border:1px solid var(--line2);border-radius:14px;overflow:hidden}
+  .mtop{display:flex;align-items:center;justify-content:space-between;padding:12px 16px;border-bottom:1px solid var(--line)}
+  .mtop .t{font-weight:600}
+  .mtop button{background:none;border:0;color:var(--tx2);cursor:pointer;font-size:20px;line-height:1}
+  .mbox video{width:100%;display:block;background:#000;max-height:72vh}
+
+  footer{border-top:1px solid var(--line);padding:36px 0;color:var(--tx3);margin-top:24px}
+  .foot{display:flex;justify-content:space-between;gap:20px;flex-wrap:wrap;font-size:13.5px}
+  .foot a{color:var(--tx2)}.foot a:hover{color:var(--acc2)}
+
+  /* Tabler-ish inline via unicode fallback: we use simple SVG/emoji-free glyphs */
+  .ic{font-style:normal}
+</style>
+</head>
+<body>
+
+<header>
+  <nav class="wrap">
+    <a class="logo" href="/"><svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#11161F"/><path d="M4 24 C 10 24, 12 8, 16 8 S 22 24, 28 24" fill="none" stroke="#5B8CFF" stroke-width="2.4" stroke-linecap="round"/><circle cx="16" cy="8" r="2.6" fill="#88AAff"/></svg> Grasp <span style="color:var(--tx3);font-weight:500">Studio</span></a>
+    <div class="navlinks">
+      <span class="navtext">
+        <a href="#studio">Generate</a>
+        <a href="#gallery">Previous runs</a>
+        <a href="https://github.com/ParthAgarwalGit/pdf-to-manim-pipeline-3B1B" target="_blank" rel="noopener">GitHub</a>
+      </span>
+    </div>
+  </nav>
+</header>
+
+<section class="hero">
+  <div class="wrap inner">
+    <span class="pill"><span class="d"></span> Running locally · connected to your API keys</span>
+    <h1>Turn a paper into a<br>3Blue1Brown-style explainer series.</h1>
+    <p class="sub">Upload a PDF and Grasp generates a series of short animated vignettes — one visual idea per scene, covering every page. A full run takes a while; you'll see live progress and time estimates below.</p>
+  </div>
+</section>
+
+<section id="studio">
+  <div class="wrap">
+    <div class="section-head">
+      <span class="eyebrow">Generate</span>
+      <h2>New render</h2>
+      <p>Pick your settings, drop a PDF, and watch it build.</p>
+    </div>
+    <div class="studio">
+      <div class="panel">
+        <form id="form">
+          <label class="drop" id="drop">
+            <i class="ic">⤒</i>
+            <span class="t" id="drop-title">Drop a PDF here, or click to choose</span>
+            <span class="s" id="drop-sub">Papers, textbook chapters, lecture notes</span>
+            <input type="file" id="file" accept="application/pdf,.pdf" />
+          </label>
+          <div class="controls">
+            <div>
+              <label for="depth">Depth</label>
+              <select id="depth"><option value="introductory">Introductory</option><option value="intermediate" selected>Intermediate</option><option value="advanced">Advanced</option></select>
+            </div>
+            <div>
+              <label for="audience">Audience</label>
+              <select id="audience"><option value="high-school">High school</option><option value="undergraduate" selected>Undergraduate</option><option value="graduate">Graduate</option></select>
+            </div>
+            <div>
+              <label for="quality">Render quality</label>
+              <select id="quality"><option value="low">Low (fastest)</option><option value="medium" selected>Medium</option><option value="high">High</option></select>
+            </div>
+          </div>
+          <button class="btn btn-primary runbtn" id="run" type="submit">Generate explainer series</button>
+          <p class="note">Uses your <span class="mono">OPENAI_API_KEY</span> + <span class="mono">ANTHROPIC_API_KEY</span> from <span class="mono">keys.env</span>. A full render can take a couple of hours — keep this tab open.</p>
+        </form>
+
+        <div id="progress">
+          <div class="stepper" id="stepper"></div>
+          <div class="stats">
+            <div class="stat"><div class="k">Elapsed</div><div class="v mono" id="st-elapsed">0s</div></div>
+            <div class="stat"><div class="k">Estimated total</div><div class="v mono" id="st-total">—</div></div>
+            <div class="stat"><div class="k">Remaining</div><div class="v mono" id="st-remaining">—</div></div>
+            <div class="stat"><div class="k">This stage</div><div class="v mono" id="st-stage">—</div></div>
+          </div>
+          <div class="curstage"><span id="cur-label"><b>Starting…</b></span><span class="eta" id="cur-eta"></span></div>
+          <div class="bar"><i id="bar"></i></div>
+          <div class="logtail" id="logtail"></div>
+        </div>
+
+        <div class="errbox" id="errbox"></div>
+        <div id="result">
+          <video id="result-video" controls playsinline></video>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="gallery">
+  <div class="wrap">
+    <div class="section-head">
+      <span class="eyebrow">Previous runs</span>
+      <h2>Full outputs from earlier runs</h2>
+      <p>Complete, narrated videos generated by the pipeline. Click to watch.</p>
+    </div>
+    <div class="gallery" id="gallery-grid"></div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap foot">
+    <div><b style="color:var(--tx)">Grasp</b> — built for the AMD Developer Hackathon: Act II · Parth Agarwal · Sumit Galgalkar · Divyansh Bisht · Vignesh KS</div>
+    <div><a href="https://github.com/ParthAgarwalGit/pdf-to-manim-pipeline-3B1B" target="_blank" rel="noopener">GitHub</a></div>
+  </div>
+</footer>
+
+<div id="modal" role="dialog" aria-modal="true">
+  <div class="mbox">
+    <div class="mtop"><span class="t" id="modal-title">Video</span><button id="modal-close" aria-label="Close">×</button></div>
+    <video id="modal-video" controls playsinline></video>
+  </div>
+</div>
+
+<script>
+(function(){
+  "use strict";
+  var EXAMPLES = /*__EXAMPLES__*/ [];
+  var STAGES_TOTAL = 13;
+
+  function fmt(s){
+    if(s==null||isNaN(s)) return "—";
+    s=Math.max(0,Math.round(s));
+    var h=Math.floor(s/3600), m=Math.floor((s%3600)/60), sec=s%60;
+    if(h) return h+"h "+m+"m";
+    if(m) return m+"m "+sec+"s";
+    return sec+"s";
+  }
+
+  // ---------- gallery ----------
+  var grid=document.getElementById('gallery-grid');
+  EXAMPLES.forEach(function(e){
+    var card=document.createElement('div'); card.className='gcard';
+    card.innerHTML=
+      '<div class="gposter">'+
+        (e.latest?'<span class="latest">Latest run</span>':'')+
+        '<div class="play"><i class="ic">▶</i></div>'+
+        '<span class="dur">'+e.minutes+'</span>'+
+      '</div>'+
+      '<div class="gmeta"><div class="t">'+e.title+'</div><div class="s">'+e.subtitle+'</div></div>';
+    card.addEventListener('click',function(){openModal(e.title,'/videos/'+e.key);});
+    grid.appendChild(card);
+  });
+
+  // ---------- modal ----------
+  var modal=document.getElementById('modal'), mVid=document.getElementById('modal-video'), mTitle=document.getElementById('modal-title');
+  function openModal(title,src){mTitle.textContent=title;mVid.src=src;modal.classList.add('open');mVid.play().catch(function(){});}
+  function closeModal(){modal.classList.remove('open');mVid.pause();mVid.removeAttribute('src');mVid.load();}
+  document.getElementById('modal-close').addEventListener('click',closeModal);
+  modal.addEventListener('click',function(e){if(e.target===modal)closeModal();});
+  document.addEventListener('keydown',function(e){if(e.key==='Escape')closeModal();});
+
+  // ---------- upload ----------
+  var fileInput=document.getElementById('file'), drop=document.getElementById('drop');
+  var dropTitle=document.getElementById('drop-title'), dropSub=document.getElementById('drop-sub');
+  fileInput.addEventListener('change',function(){
+    if(fileInput.files[0]){drop.classList.add('has');dropTitle.textContent=fileInput.files[0].name;dropSub.textContent='Ready to generate';}
+  });
+  ['dragover','dragenter'].forEach(function(ev){drop.addEventListener(ev,function(e){e.preventDefault();drop.classList.add('has');});});
+  drop.addEventListener('dragleave',function(){if(!fileInput.files[0])drop.classList.remove('has');});
+  drop.addEventListener('drop',function(e){e.preventDefault();if(e.dataTransfer.files[0]){fileInput.files=e.dataTransfer.files;fileInput.dispatchEvent(new Event('change'));}});
+
+  // ---------- progress UI ----------
+  var stepper=document.getElementById('stepper');
+  function buildStepper(labels){
+    stepper.innerHTML='';
+    labels.forEach(function(l,i){
+      var d=document.createElement('span'); d.className='step'; d.dataset.i=i+1;
+      d.innerHTML='<span class="b"></span>'+l;
+      stepper.appendChild(d);
+    });
+  }
+  var STEP_LABELS=["Ingest","Validate","Vision & OCR","Segment","Storyboard","Grade","Schema","Scene code","Render","Narrate","Compose","Review","Finalize"];
+
+  var poll=null;
+  function startPoll(jobId){
+    document.getElementById('progress').style.display='block';
+    document.getElementById('errbox').style.display='none';
+    document.getElementById('result').style.display='none';
+    buildStepper(STEP_LABELS);
+    function tick(){
+      fetch('/status/'+jobId).then(function(r){return r.json();}).then(function(s){render(s);
+        if(s.state==='done'||s.state==='error'){clearInterval(poll);}
+      }).catch(function(){});
+    }
+    tick(); poll=setInterval(tick,2500);
+  }
+
+  function render(s){
+    document.getElementById('st-elapsed').textContent=fmt(s.elapsed_sec);
+    document.getElementById('st-total').textContent=fmt(s.eta_total_sec);
+    document.getElementById('st-remaining').textContent=fmt(s.eta_remaining_sec);
+    document.getElementById('st-stage').textContent=fmt(s.stage_eta_sec);
+
+    // stepper states
+    [].forEach.call(stepper.children,function(el){
+      var i=parseInt(el.dataset.i,10); el.className='step';
+      if(i<s.stage_index) el.classList.add('done');
+      else if(i===s.stage_index) el.classList.add('active');
+    });
+
+    var label=s.stage_label||'Working…';
+    if(s.stage==='VideoRenderer'&&s.scenes_total){label='Rendering scene '+ (s.scenes_done||0) +' / '+s.scenes_total;}
+    document.getElementById('cur-label').innerHTML='<b>'+label+'</b>';
+    document.getElementById('cur-eta').textContent=(s.stage_eta_sec!=null&&s.state==='running')?('~'+fmt(s.stage_eta_sec)+' left'):'';
+
+    var pct;
+    if(s.scenes_total&&s.scenes_done!=null&&s.stage_index>=9){pct=Math.min(100,100*s.scenes_done/s.scenes_total);}
+    else{pct=Math.min(100,100*(s.stage_index-0.5)/STAGES_TOTAL);}
+    if(s.state==='done')pct=100;
+    document.getElementById('bar').style.width=Math.max(2,pct)+'%';
+
+    var lt=document.getElementById('logtail');
+    lt.innerHTML=''; (s.log_tail||[]).forEach(function(l){var d=document.createElement('div');d.textContent=l;lt.appendChild(d);}); lt.scrollTop=lt.scrollHeight;
+
+    if(s.state==='error'){
+      var eb=document.getElementById('errbox'); eb.style.display='block'; eb.textContent=s.error||'The run failed.';
+      document.getElementById('run').disabled=false; document.getElementById('run').textContent='Generate explainer series';
+    }
+    if(s.state==='done'&&s.video_url){
+      document.getElementById('result').style.display='block';
+      var v=document.getElementById('result-video'); if(v.src.indexOf(s.video_url)<0)v.src=s.video_url;
+      document.getElementById('cur-label').innerHTML='<b style="color:var(--ok)">Done — your explainer series is ready.</b>';
+      document.getElementById('run').disabled=false; document.getElementById('run').textContent='Generate another';
+    }
+  }
+
+  document.getElementById('form').addEventListener('submit',function(e){
+    e.preventDefault();
+    if(!fileInput.files[0]){alert('Choose a PDF first.');return;}
+    var fd=new FormData();
+    fd.append('file',fileInput.files[0]);
+    fd.append('depth',document.getElementById('depth').value);
+    fd.append('audience',document.getElementById('audience').value);
+    fd.append('quality',document.getElementById('quality').value);
+    var btn=document.getElementById('run'); btn.disabled=true; btn.textContent='Starting…';
+    fetch('/convert',{method:'POST',body:fd}).then(function(r){
+      if(!r.ok)return r.json().then(function(j){throw new Error(j.detail||'upload failed');});
+      return r.json();
+    }).then(function(j){startPoll(j.job_id);}).catch(function(err){
+      btn.disabled=false; btn.textContent='Generate explainer series';
+      var eb=document.getElementById('errbox'); eb.style.display='block'; eb.textContent=String(err.message||err);
+    });
+  });
+})();
+</script>
+</body>
+</html>

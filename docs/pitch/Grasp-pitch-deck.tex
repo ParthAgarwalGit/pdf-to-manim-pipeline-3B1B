@@ -1,0 +1,299 @@
+\documentclass[aspectratio=169,11pt]{beamer}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{helvet}
+\renewcommand{\familydefault}{\sfdefault}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc}
+\usepackage{xcolor}
+\usepackage{graphicx}
+
+% ---------- palette ----------
+\definecolor{ink}{HTML}{1A1D24}
+\definecolor{accent}{HTML}{2F6DB5}
+\definecolor{accent2}{HTML}{E0A32E}
+\definecolor{muted}{HTML}{667085}
+\definecolor{lightbg}{HTML}{F3F6FA}
+\definecolor{rule}{HTML}{D8DEE7}
+
+% ---------- base look ----------
+\setbeamertemplate{navigation symbols}{}
+\setbeamercolor{normal text}{fg=ink}
+\setbeamercolor{structure}{fg=accent}
+\setbeamercolor{frametitle}{fg=ink}
+\setbeamerfont{frametitle}{series=\bfseries,size=\Large}
+\setbeamertemplate{itemize item}{\textcolor{accent}{\rule[0.2ex]{0.55ex}{0.55ex}}}
+\setbeamertemplate{itemize subitem}{\textcolor{muted}{\rule[0.2ex]{0.45ex}{0.45ex}}}
+\setbeamerfont{itemize/enumerate body}{size=\normalsize}
+\setbeamerfont{itemize/enumerate subbody}{size=\small}
+
+% frame title with a thin accent rule
+\setbeamertemplate{frametitle}{%
+  \vspace{0.6em}\hspace{0.2em}\insertframetitle\par
+  \vspace{2pt}{\color{accent}\rule{2.2em}{2.2pt}}\par\vspace{0.2em}}
+
+% footer
+\setbeamertemplate{footline}{%
+  \vspace{2pt}\hbox to\paperwidth{\hspace{1em}{\scriptsize\color{muted}Grasp}%
+  \hfill{\scriptsize\color{muted}\insertframenumber}\hspace{1em}}\vspace{3pt}}
+
+\newcommand{\arr}{\,\textcolor{accent}{$\rightarrow$}\,}
+\newcommand{\lead}[1]{\textcolor{accent}{\textbf{#1}}}
+
+% full-bleed accent divider
+\newcommand{\divider}[2]{%
+\begin{frame}[plain]
+\begin{tikzpicture}[remember picture,overlay]
+\fill[accent] (current page.south west) rectangle (current page.north east);
+\node[anchor=west,text=white,font=\bfseries\Huge] at ([xshift=1.2cm,yshift=0.6cm]current page.west) {#1};
+\node[anchor=west,text=white!85,font=\large] at ([xshift=1.25cm,yshift=-0.6cm]current page.west) {#2};
+\end{tikzpicture}
+\end{frame}}
+
+\begin{document}
+
+% ============ TITLE ============
+\begin{frame}[plain]
+\begin{tikzpicture}[remember picture,overlay]
+\fill[ink] (current page.south west) rectangle (current page.north east);
+\fill[accent] ([yshift=-2.35cm]current page.north west) rectangle ([yshift=-2.55cm]current page.north east);
+\node[anchor=west,text=white,font=\bfseries\fontsize{54}{54}\selectfont]
+  at ([xshift=1.2cm,yshift=1.7cm]current page.west) {Grasp};
+\node[anchor=west,text=white!88,font=\Large,text width=13.6cm,align=left]
+  at ([xshift=1.25cm,yshift=0.4cm]current page.west)
+  {Turn any paper into a 3Blue1Brown-style explainer series.};
+\node[anchor=west,text=accent2,font=\normalsize]
+  at ([xshift=1.25cm,yshift=-1.4cm]current page.west)
+  {AMD Developer Hackathon: ACT II \ \textcolor{white!45}{|}\ \ Unicorn Track};
+\node[anchor=west,text=white!70,font=\small]
+  at ([xshift=1.25cm,yshift=-2.15cm]current page.west)
+  {Parth Agarwal \ \textperiodcentered\ Sumit Galgalkar \ \textperiodcentered\ Divyansh Bisht \ \textperiodcentered\ Vignesh KS};
+\node[anchor=west,text=white!55,font=\footnotesize]
+  at ([xshift=1.25cm,yshift=-2.75cm]current page.west)
+  {github.com/ParthAgarwalGit/pdf-to-manim-pipeline-3B1B};
+\end{tikzpicture}
+\end{frame}
+
+% ============ PROBLEM ============
+\begin{frame}{The paper you never finished}
+\vspace{0.3em}
+\begin{columns}[T]
+\column{0.56\textwidth}
+\begin{itemize}
+  \item Dense PDFs are how knowledge ships \textemdash{} and the \textbf{worst way to actually learn it}.
+  \item You didn't abandon that paper because it was too hard.
+  \item You abandoned it because \lead{nobody drew it for you.}
+  \item Walls of notation carry the idea; they don't \emph{show} it.
+\end{itemize}
+\column{0.42\textwidth}
+\begin{tikzpicture}
+\fill[lightbg,rounded corners=6pt] (0,0) rectangle (5.2,3.6);
+\foreach \y in {0.5,0.95,1.4,1.85,2.3,2.75} {
+  \draw[rule,line width=1.2pt] (0.5,\y) -- (4.7,\y);}
+\node[muted,font=\scriptsize] at (2.6,3.15) {a page you gave up on};
+\node[accent,font=\small\bfseries] at (2.6,0.18) {\ \ };
+\end{tikzpicture}
+\end{columns}
+\vspace{0.6em}
+\begin{center}\color{muted}\small
+Millions of papers, textbooks, and lecture notes. Almost none have a video that makes them click.
+\end{center}
+\end{frame}
+
+% ============ WHY VIDEO ============
+\begin{frame}{Video works. It just doesn't scale.}
+\begin{itemize}
+  \item The gold standard for understanding is \lead{animation} \textemdash{} motion, transformation, progressive reveal (think 3Blue1Brown).
+  \item But one great explainer is \textbf{hours of hand-written Manim per concept}.
+  \item So the best explainers on the internet cover a \emph{tiny} handful of topics\ldots
+  \item \ldots and the long tail of everything you actually need to read stays un-drawn.
+\end{itemize}
+\vspace{0.8em}
+\begin{center}
+\begin{tikzpicture}[font=\small]
+\node[draw=rule,rounded corners=4pt,fill=lightbg,minimum width=3.2cm,minimum height=1.1cm,align=center] (a) {A genius animator\\\scriptsize weeks / concept};
+\node[right=1.6cm of a,draw=accent,line width=1pt,rounded corners=4pt,fill=lightbg,minimum width=3.2cm,minimum height=1.1cm,align=center,text=ink] (b) {\textbf{Grasp}\\\scriptsize a run / document};
+\draw[-{Latex[length=2mm]},accent,line width=1pt] (a)--(b);
+\end{tikzpicture}
+\end{center}
+\end{frame}
+
+% ============ SOLUTION ============
+\divider{Grasp}{PDF in. A whole series of animated explainers out.}
+
+\begin{frame}{What it does}
+\vspace{0.4em}
+\begin{itemize}
+  \item Upload a PDF \arr{} get a \lead{series} of short animated vignettes \textemdash{} one focused visual idea each.
+  \item \textbf{Covers every page}, not just the flashy parts \textemdash{} provably, exactly once.
+  \item Visualization-first: every scene must \emph{draw} the concept, never narrate over text.
+  \item A 20-page paper becomes many small videos, not one long lecture.
+\end{itemize}
+\vspace{0.7em}
+\begin{center}
+\begin{tikzpicture}[font=\small]
+\node[draw=rule,rounded corners=5pt,fill=lightbg,minimum width=2.4cm,minimum height=1.3cm,align=center] (pdf) {\textbf{PDF}\\\scriptsize any paper};
+\node[right=2.4cm of pdf,minimum width=6.6cm] (out) {};
+\foreach \i/\dx in {0/0,1/1.7,2/3.4,3/5.1} {
+  \node[draw=accent,line width=0.8pt,rounded corners=3pt,fill=white,minimum width=1.45cm,minimum height=1.0cm]
+    at ($(out.west)+(\dx,0)$) {\scriptsize scene \i};}
+\draw[-{Latex[length=2mm]},accent,line width=1pt] (pdf.east) -- ($(out.west)+(-0.15,0)$);
+\node[muted,font=\scriptsize,below=0.15cm of pdf] {} ;
+\end{tikzpicture}
+\end{center}
+\end{frame}
+
+% ============ DEMO ============
+\begin{frame}{See it}
+\begin{columns}[T]
+\column{0.5\textwidth}
+\textbf{Live web app}\\[2pt]
+{\small\color{muted}Upload a PDF, watch the vignette series play in the browser.}\par\vspace{10pt}
+\begin{itemize}\small
+  \item Depth, audience, and quality controls
+  \item Runs the real pipeline end-to-end
+  \item Public link for judging
+\end{itemize}
+\vspace{8pt}
+{\footnotesize\color{accent}\textbf{Demo:} \_\_\_.gradio.live \ \ \textcolor{muted}{(insert live URL)}}
+\column{0.5\textwidth}
+\begin{tikzpicture}
+\draw[rule,line width=1pt,rounded corners=6pt] (0,0) rectangle (5.6,3.7);
+\fill[lightbg,rounded corners=6pt] (0,0) rectangle (5.6,3.7);
+\node[muted,font=\small] at (2.8,2.4) {\textbf{[ hero render frames ]}};
+\node[muted,font=\scriptsize,align=center] at (2.8,1.5) {drop 2--3 striking stills\\from your best run here};
+\end{tikzpicture}
+\end{columns}
+\end{frame}
+
+% ============ HOW IT WORKS ============
+\begin{frame}{How it works}
+{\small\color{muted}A 10-stage agent pipeline with quality loops. Five phases:}\par\vspace{10pt}
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[font=\small,
+  stage/.style={draw=accent,line width=0.9pt,rounded corners=4pt,fill=lightbg,
+    text=ink,minimum height=1.5cm,minimum width=2.5cm,align=center}]
+\node[stage] (a) {\textbf{Read}\\\scriptsize ingest \textperiodcentered\ OCR\\\scriptsize \textperiodcentered\ vision};
+\node[stage,right=0.7cm of a] (b) {\textbf{Plan}\\\scriptsize segment \textperiodcentered\ script\\\scriptsize \textperiodcentered\ visual layout};
+\node[stage,right=0.7cm of b] (c) {\textbf{Generate}\\\scriptsize schema-valid\\\scriptsize Manim code};
+\node[stage,right=0.7cm of c] (d) {\textbf{Render}\\\scriptsize video \&\\\scriptsize narration};
+\node[stage,right=0.7cm of d] (e) {\textbf{Review}\\\scriptsize frame-level\\\scriptsize visual QA};
+\foreach \x/\y in {a/b,b/c,c/d,d/e}{\draw[-{Latex[length=2.4mm]},accent,line width=1pt] (\x)--(\y);}
+\draw[-{Latex[length=2.4mm]},accent2,line width=1pt,dashed] (e.north) to[bend right=32]
+  node[above,font=\scriptsize,text=accent2]{regenerate on failure} (c.north);
+\end{tikzpicture}}
+\vspace{6pt}
+\begin{center}\small\color{muted}
+Each agent has one job and an isolated failure mode \textemdash{} a bad scene is skipped, never fatal.
+\end{center}
+\end{frame}
+
+% ============ DIFFERENTIATORS ============
+\begin{frame}{Why it's more than a prompt}
+\begin{columns}[T]
+\column{0.5\textwidth}
+\begin{itemize}\small
+  \item \lead{Coverage guarantee}\\ every source segment drawn exactly once; gaps \& redundancy detected.
+  \item \lead{Visual-archetype library}\\ 11 concept$\rightarrow$visual patterns (tangent-sweep, tip-to-tail, grid-morph\ldots).
+  \item \lead{Closed primitive catalog}\\ the model can only emit validated Manim objects \textemdash{} no hallucinated classes.
+\end{itemize}
+\column{0.5\textwidth}
+\begin{itemize}\small
+  \item \lead{AST security gate}\\ generated code is screened (no eval/exec/reflection) before it runs \textemdash{} defends against malicious PDFs.
+  \item \lead{Frame-level visual QA}\\ we judge the actual \emph{pixels} \textemdash{} blank or static scenes get flagged and rewritten.
+\end{itemize}
+\vspace{6pt}
+{\footnotesize\color{muted}These are guarantees, not vibes \textemdash{} enforced by schemas and tests.}
+\end{columns}
+\end{frame}
+
+% ============ ARCHITECTURE ============
+\begin{frame}{Architecture \& stack}
+{\small\color{muted}Right tool for each job: frontier models think; AMD does the heavy lifting.}\par\vspace{8pt}
+\resizebox{0.98\textwidth}{!}{%
+\begin{tikzpicture}[font=\small]
+\node[draw=rule,line width=1pt,rounded corners=6pt,fill=lightbg,minimum width=5.6cm,minimum height=2.6cm,align=center] (l)
+  {\textbf{Reasoning}\\[3pt]\scriptsize frontier-model APIs\\\scriptsize script \textperiodcentered\ storyboard\\\scriptsize vision/OCR \textperiodcentered\ code generation};
+\node[draw=accent,line width=1.2pt,rounded corners=6pt,fill=lightbg,minimum width=5.6cm,minimum height=2.6cm,align=center,right=2.2cm of l] (r)
+  {\textbf{Compute}\\[3pt]\scriptsize AMD Developer Cloud \textperiodcentered\ MI300X\\\scriptsize render \textperiodcentered\ video encode\\\scriptsize parallel scene fan-out \textperiodcentered\ demo host};
+\draw[-{Latex[length=3mm]},accent,line width=1.2pt] (l)--(r) node[midway,above,font=\scriptsize,text=accent]{visual plan + code};
+\end{tikzpicture}}
+\vspace{8pt}
+\begin{center}\footnotesize\color{muted}
+\textbf{Stack:} Manim \textperiodcentered\ Pydantic \textperiodcentered\ PyMuPDF \textperiodcentered\ Pillow \textperiodcentered\ NumPy \textperiodcentered\ FFmpeg \textperiodcentered\ LaTeX \textperiodcentered\ Click \textperiodcentered\ Gradio \textperiodcentered\ Docker
+\end{center}
+\end{frame}
+
+% ============ MARKET ============
+\begin{frame}{Who needs this}
+\begin{columns}[T]
+\column{0.55\textwidth}
+\begin{itemize}
+  \item \lead{Students} drowning in dense course PDFs.
+  \item \lead{Researchers} triaging papers outside their sub-field.
+  \item \lead{Educators} who want visuals but can't animate.
+  \item \lead{Self-learners} working through textbooks alone.
+\end{itemize}
+\vspace{6pt}
+{\small The market is the \textbf{long tail of every document} that deserves a video and will never get a hand-made one.}
+\column{0.45\textwidth}
+\begin{tikzpicture}
+\fill[lightbg,rounded corners=6pt] (0,0) rectangle (5,3.4);
+\node[ink,font=\small\bfseries] at (2.5,2.9) {The gap nobody fills};
+\node[muted,font=\scriptsize,align=center] at (2.5,1.9)
+  {full document $\rightarrow$ a complete,\\coverage-checked series\\of short explainers};
+\node[accent,font=\scriptsize,align=center] at (2.5,0.7)
+  {also a citable research\\contribution};
+\end{tikzpicture}
+\end{columns}
+\end{frame}
+
+% ============ TRACTION ============
+\begin{frame}{Built at the hackathon}
+\vspace{0.3em}
+\begin{columns}[T]
+\column{0.5\textwidth}
+\begin{itemize}
+  \item \lead{Working end-to-end} \textemdash{} 10 agents, PDF to composed video.
+  \item \lead{644 tests passing} \textemdash{} fast, hermetic, deterministic suite.
+  \item \lead{Containerized} \textemdash{} one command to build, smoke-test, and run.
+  \item \lead{Deployed} on AMD Developer Cloud with a live web demo.
+\end{itemize}
+\column{0.5\textwidth}
+\begin{tikzpicture}[font=\small]
+\foreach \n/\l/\y in {644/{tests passing}/2.9, 10/{specialized agents}/1.75, 11/{visual archetypes}/0.6}{
+  \node[accent,font=\bfseries\Large,anchor=east] at (1.7,\y) {\n};
+  \node[muted,anchor=west] at (1.9,\y) {\l};}
+\end{tikzpicture}
+\end{columns}
+\vspace{0.4em}
+{\footnotesize\color{muted}Honest status: architecture is complete and green; the hero render is the last mile.}
+\end{frame}
+
+% ============ VISION ============
+\divider{Where this goes}{Any document, drawn on demand.}
+
+\begin{frame}{The vision}
+\begin{itemize}
+  \item Point Grasp at \textbf{any} document \textemdash{} paper, textbook chapter, lecture notes \textemdash{} and get an explainer series back.
+  \item \lead{Personalized}: the same source at high-school, undergrad, or graduate depth.
+  \item \lead{A growing library}: every generated series is reusable, searchable, shareable.
+  \item The goal: \textbf{understanding on demand}, for the millions of documents that will never get a hand-made video.
+\end{itemize}
+\end{frame}
+
+% ============ TEAM / CLOSE ============
+\begin{frame}[plain]
+\begin{tikzpicture}[remember picture,overlay]
+\fill[ink] (current page.south west) rectangle (current page.north east);
+\node[anchor=west,text=white,font=\bfseries\Huge] at ([xshift=1.2cm,yshift=1.7cm]current page.west) {Every paper, finally drawn.};
+\node[anchor=west,text=accent2,font=\large] at ([xshift=1.25cm,yshift=0.55cm]current page.west) {Grasp};
+\node[anchor=west,text=white!80,font=\small] at ([xshift=1.25cm,yshift=-0.9cm]current page.west)
+  {Parth Agarwal \ \textperiodcentered\ Sumit Galgalkar \ \textperiodcentered\ Divyansh Bisht \ \textperiodcentered\ Vignesh KS \ \textperiodcentered\ BITS Pilani};
+\node[anchor=west,text=white!60,font=\footnotesize] at ([xshift=1.25cm,yshift=-1.7cm]current page.west)
+  {github.com/ParthAgarwalGit/pdf-to-manim-pipeline-3B1B \ \ \textcolor{white!35}{|} \ \ demo: \_\_\_.gradio.live};
+\end{tikzpicture}
+\end{frame}
+
+\end{document}

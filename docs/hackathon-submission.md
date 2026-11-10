@@ -1,21 +1,37 @@
 # Submission pack — AMD Developer Hackathon: ACT II
 
-Copy-paste starting points for the lablab.ai form. Edit to taste; keep the AMD
-framing truthful (see [amd-deployment.md](amd-deployment.md)).
+Copy-paste starting points for the lablab.ai form. Edit to taste.
 
 **Track:** Unicorn Track (judged on creativity, originality, completeness, use
 of AMD platforms, and product/market potential).
 
+Ground rule: AMD is infrastructure, not the pitch. It gets one factual mention
+in the technical section and in the tags — not in the title, tagline, cover
+image, or every slide. Judges read forced sponsor-name-dropping as padding.
+
 ---
 
 ## Project Title
-**Grasp — turn any paper into a 3Blue1Brown-style explainer series, rendered on AMD**
+**Grasp — turn any paper into a 3Blue1Brown-style explainer series**
 
 ## Short Description (1 line)
 Upload a PDF; get a provably-complete series of short, animated explainer
-vignettes — with rendering and encoding running on AMD Developer Cloud.
+vignettes — every scene draws the concept instead of narrating over text.
 
-## Long Description
+## Long Description (under 100 words)
+
+Grasp turns any PDF into a series of short, 3Blue1Brown-style animated
+explainers — one visual idea per scene, covering every page, never narrating
+over a wall of text. A multi-agent pipeline segments the source for guaranteed
+full coverage, plans each scene as a schema-validated visual layout (a closed
+catalog of Manim primitives, so nothing hallucinated slips through), generates
+and renders the code, then a frame-QA reviewer inspects actual pixels to catch
+blank or static scenes before they ship. Generated code passes a security gate
+before execution. Containerized and deployed on AMD Developer Cloud (MI300X)
+for rendering and encoding.
+
+<details>
+<summary>Longer version, if the form allows more room</summary>
 
 **Problem.** Dense academic PDFs are how knowledge is distributed and the worst
 way to actually learn it. A great explainer video (think 3Blue1Brown) *draws*
@@ -52,45 +68,46 @@ rendered pixels and flags blank or static scenes for regeneration.
 - **Frame-level visual QA** — rendered frames are judged directly, not just the
   code text.
 
-**Use of AMD.** The pipeline is containerized and runs on **AMD Developer
-Cloud**. Rendering and encoding — the bulk of the compute, dozens of scenes per
-document — run on AMD (EPYC CPUs, with an optional ROCm GPU render/encode path).
-Frontier models are used only for the reasoning/codegen step over the API, so
-the visual quality that defines the product is uncompromised while the heavy,
-parallelizable workload runs on AMD.
+**Technical implementation.** The pipeline is containerized and deployed on a
+single AMD Instinct MI300X instance on AMD Developer Cloud, which handles
+rendering and video encoding — the bulk of the compute, dozens of scenes per
+document — and hosts the web demo. Reasoning (script, storyboard, vision,
+code generation) runs over frontier-model APIs, so output quality is
+unaffected by the deployment target.
 
 **Result.** [Link your hero video here.] A N-page paper becomes M short
 vignettes in one run; cost is tracked per run in the manifest.
 
+</details>
+
 ## Technology & Category Tags
-`AMD Developer Cloud`, `AMD EPYC`, `ROCm`, `Manim`, `Multi-agent`, `LLM`,
-`Generative Video`, `Computer Vision`, `EdTech`, `Python`, `Docker`, `Pydantic`,
-`FFmpeg`
+`Manim`, `Multi-agent`, `LLM`, `Generative Video`, `Computer Vision`, `EdTech`,
+`Python`, `Docker`, `Pydantic`, `FFmpeg`, `AMD Developer Cloud`
 
 ---
 
 ## Cover Image
 A 2x3 contact sheet of striking frames from the hero render (a clean tangent
-sweep, a vector tip-to-tail, a matrix grid-morph), with the title and a small
-"Runs on AMD Developer Cloud" badge. Alternative: the 10-stage pipeline diagram
-with the render/encode stages marked as running on AMD.
+sweep, a vector tip-to-tail, a matrix grid-morph) with the title. Let the
+visuals carry it — no badges or logos needed.
 
 ## Video Presentation (~3–4 min, clarity over polish)
 1. **0:00–0:20 — Problem.** Scroll a dense PDF; "this is unwatchable."
 2. **0:20–1:50 — Live demo.** Upload the PDF in the web app; show the vignette
    series playing. This is the most important 90 seconds — let the output speak.
-3. **1:50–2:50 — How it works + AMD.** The 10-stage pipeline; coverage
-   guarantee, archetype library, security gate, frame-QA. Show the render
-   running on the AMD Developer Cloud instance (`htop`/`rocm-smi` screenshot).
+3. **1:50–2:50 — How it works.** The 10-stage pipeline; coverage guarantee,
+   archetype library, security gate, frame-QA. One line on deployment: "runs
+   containerized on an AMD Instinct MI300X instance" — state it, don't dwell.
 4. **2:50–3:30 — Vision.** Any paper → an explainer series; where this goes.
 
 ## Slide Presentation (outline)
-1. Title + one-line pitch + "Runs on AMD Developer Cloud".
+1. Title + one-line pitch.
 2. Problem: papers don't teach; hand-made explainers don't scale.
 3. Solution + a hero frame.
-4. Architecture diagram (10 stages), AMD render/encode stages highlighted.
+4. Architecture diagram (10 stages).
 5. What's novel (coverage guarantee, archetype library, security gate, frame-QA).
-6. AMD Developer Cloud: what runs where + the evidence screenshot.
+6. Deployment: containerized, runs on AMD Developer Cloud (MI300X) — one slide,
+   stated plainly.
 7. Results (hero video) + product vision + team.
 
 ## Submission checklist (map to the form)

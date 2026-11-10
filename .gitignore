@@ -145,3 +145,5 @@ dmypy.json
 # Kiro specific (keep specs and steering)
 # .kiro/specs/
 # .kiro/steering/
+# guildly agent workspace (linked project) — unstaged by default
+.guildly/

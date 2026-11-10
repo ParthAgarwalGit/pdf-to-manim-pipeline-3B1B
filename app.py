@@ -79,7 +79,7 @@ def convert(pdf_file, depth, audience, quality, skip_tts):
         proc = subprocess.run(
             cmd, capture_output=True, text=True,
             cwd=str(Path(__file__).resolve().parent),
-            timeout=int(os.getenv("DEMO_TIMEOUT_SECONDS", "3600")),
+            timeout=int(os.getenv("DEMO_TIMEOUT_SECONDS", "14400")),
         )
     except subprocess.TimeoutExpired:
         return None, "Pipeline timed out. Try fewer pages or a lower quality."
