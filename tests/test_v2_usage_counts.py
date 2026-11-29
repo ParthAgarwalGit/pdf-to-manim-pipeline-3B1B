@@ -17,7 +17,7 @@ def test_vision_call_survives_missing_token_counts(monkeypatch, tmp_path):
             return SimpleNamespace(text=None, usage_metadata=usage, finish_reason="MAX_TOKENS")
 
     class FakeClient:
-        def __init__(self, api_key=None):
+        def __init__(self, api_key=None, http_options=None):
             self.models = FakeModels()
 
     monkeypatch.setattr("google.genai.Client", FakeClient)
