@@ -15,7 +15,8 @@ from .prompt_text import CODEGEN_STYLE_RULES, REPAIR_RECIPES
 from .providers import MissingProviderKey, ProviderRouter
 
 
-CODE_PROMPT_VERSION = "v2-creative-code-5-argon-style-layout"
+CODE_PROMPT_VERSION = "v2-creative-code-6-style-formula-parts"
+REDESIGN_TASK_SUFFIX = "-redesign"
 # Argon's thinking shares the output budget; a long scene's code needs room.
 CODE_OUTPUT_TOKENS = 16000
 # Findings shown to the repair model, most serious first.
@@ -57,16 +58,17 @@ class CodeGenerationService:
             visual_world=visual_world,
             avoid_defects=avoid_defects,
         )
+        # A redesign is optional polish: its id tells the run store it may not
+        # spend the money kept back for the presenter (state.hold_bound).
+        task_id = f"code-{scene.scene_id}" + (REDESIGN_TASK_SUFFIX if avoid_defects else "")
         try:
             response = await self.router.text(
-                stage="code_generation", task_id=f"code-{scene.scene_id}", scene_id=scene.scene_id,
+                stage="code_generation", task_id=task_id, scene_id=scene.scene_id,
                 provider="google", model=CODE_MODEL, system=system,
                 prompt=prompt, max_output_tokens=CODE_OUTPUT_TOKENS,
             )
             raw_code = clean_code(response.text)
-            return instrument_scene_code(
-                raw_code, class_name=class_name, scene=scene, contract=contract,
-            ).code
+            return self._instrument(raw_code, class_name, scene, contract)
         except MissingProviderKey:
             if self.router.strict_keys:
                 raise
@@ -124,9 +126,27 @@ adds those automatically. Do not claim success; the pipeline will render and mea
             image_paths=[Path(path) for path in frame_paths[:8]], max_output_tokens=CODE_OUTPUT_TOKENS,
         )
         repaired = clean_code(response.text)
-        return instrument_scene_code(
-            repaired, class_name=class_name, scene=scene, contract=contract,
-        ).code
+        return self._instrument(repaired, class_name, scene, contract)
+
+    def _instrument(
+        self, raw_code: str, class_name: str, scene: NarratedScene, contract: VisualContract,
+    ) -> str:
+        """Instrument model-written code and record any formula colors it had to drop."""
+
+        summary = instrument_scene_code(
+            raw_code, class_name=class_name, scene=scene, contract=contract,
+        )
+        if summary.dropped_glyph_colors:
+            self.router.artifacts.event(
+                "glyph_colors_dropped", stage="code_generation", scene_id=scene.scene_id,
+                message=(
+                    f"Removed {len(summary.dropped_glyph_colors)} formula coloring(s) that picked "
+                    "characters by position; TeX glyph positions put the color on the wrong "
+                    "characters."
+                ),
+                statements=list(summary.dropped_glyph_colors),
+            )
+        return summary.code
 
     def reinstrument(self, code: str, scene: NarratedScene, contract: VisualContract) -> str:
         """Re-time existing scene code against new narration timing; no model call."""
@@ -187,9 +207,7 @@ layout-engine, artifact-registration, or audio-timing code; the runtime adds tho
                 message="GEMINI_API_KEY is not configured; the existing visuals were kept.",
             )
             return self.reinstrument(code, scene, contract)
-        return instrument_scene_code(
-            clean_code(response.text), class_name=class_name, scene=scene, contract=contract,
-        ).code
+        return self._instrument(clean_code(response.text), class_name, scene, contract)
 
 
 def repair_findings(findings: list[VerificationFinding]) -> list[VerificationFinding]:

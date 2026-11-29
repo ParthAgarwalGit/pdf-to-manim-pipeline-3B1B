@@ -314,3 +314,50 @@ def _section_durations(code: str) -> dict[str, float]:
                 run_time = next(item.value.value for item in call.keywords if item.arg == "run_time")
                 durations[active] += float(run_time)
     return durations
+
+
+GLYPH_COLORED_SCENE = r'''
+from manim import *
+
+class GeneratedScene(Scene):
+    def construct(self):
+        self.next_section("beat_1")
+        step = MathTex(r"\bar{z}_1 = \hat{w}_F^T \hat{\mu}_1 = 52", font_size=29).scale_to_fit_width(5.3)
+        step[0][0:3].set_color(RED_C)
+        step[0][11:13].set_color(RED_C)
+        parts = MathTex(r"\bar{z}_1", "=", "52")
+        parts[2].set_color(RED_C)
+        nodes = VGroup(VGroup(Circle(), Dot()), VGroup(Circle(), Dot()))
+        nodes[0][0].set_color(BLUE)
+        for index in (14, 15):
+            step[0][index].set_fill(GOLD_C)
+        self.play(Write(step), Write(parts), Create(nodes), step[0][3:5].animate.set_color(GREEN), run_time=2)
+        self.next_section("beat_2")
+        self.wait(2)
+'''
+
+
+def test_instrumentation_drops_formula_colors_chosen_by_glyph_position():
+    result = instrument_scene_code(
+        GLYPH_COLORED_SCENE, class_name="V2Scene01", scene=_scene(), contract=_contract(),
+    )
+
+    # The glyph-position colorings of the MathTex are gone; the loop that held
+    # one keeps a pass so the code stays valid.
+    assert result.dropped_glyph_colors == (
+        "step[0][0:3].set_color(RED_C)",
+        "step[0][11:13].set_color(RED_C)",
+        "step[0][index].set_fill(GOLD_C)",
+    )
+    assert "step[0][11:13]" not in result.code and "set_fill(GOLD_C)" not in result.code
+    ast.parse(result.code)
+    # Whole parts, other objects' indexing and animations are left alone.
+    assert "parts[2].set_color(RED_C)" in result.code
+    assert "nodes[0][0].set_color(BLUE)" in result.code
+    assert "step[0][3:5].animate.set_color(GREEN)" in result.code
+
+
+def test_codegen_rules_ask_for_formulas_colored_by_part():
+    assert "Color a formula by its parts, never by glyph position" in CODEGEN_STYLE_RULES
+    assert 'eq[4].set_color(RED_C)' in CODEGEN_STYLE_RULES
+    assert r"\hat{w}_F^T is four" in CODEGEN_STYLE_RULES

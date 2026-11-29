@@ -34,10 +34,12 @@ STOCK_PHRASES = (
 
 # Hook word limits: spoken by an on-camera presenter, or by the narrator over
 # the first picture. planning.hook_problems() enforces them.
-# 34 words fit one presenter clip (about 13 s): a longer opening is split into
-# separately generated clips with a visible jump between them.
-# Spoken by the presenter in one clip: longer hooks ran out of clip time.
-HOOK_MAX_WORDS_PRESENTER = 30
+# The presenter limit was 30 words so the hook fit one clip, but planners
+# write 39-79-word hooks and squeezing them to 30 cut the setup the question
+# needs ("Splitting the group centers seems obvious. ... tilt the line?"). A
+# hook over about 34 words is now spoken as two clips cut at a sentence end;
+# a hook that makes sense is worth that cut.
+HOOK_MAX_WORDS_PRESENTER = 40
 HOOK_MAX_WORDS_NARRATOR = 45
 
 HOOK_CHAIN = """Build the hook as a chain of three or four short sentences, each one following from the sentence before it:
@@ -46,6 +48,7 @@ HOOK_CHAIN = """Build the hook as a chain of three or four short sentences, each
      (c) the snag: what goes wrong with that attempt, and why, stated so that it is true for the running example's actual values;
      (d) the central question in at most 15 words, left unanswered.
    Introduce every person, object, quantity and number before you use it. Never state a conclusion the listener has no reason yet to believe.
+   Use words a newcomer already knows. Say what a thing is instead of using its technical name or a shorthand ("a line halfway between the two groups' average scores", not "splitting the group centers"), and never point at something only a picture would show ("the line", "the grid", "tilt") before a sentence has said what it is. After the first sentence the listener knows what we are trying to do or find out.
    The hook poses the problem; it never gives away what the video works out. Leave every count, value and result that a scene derives to that scene (say "the laws we have are not enough", not "sixteen unknowns but only five equations"). Exactly one question mark, at the end. No dashes, semicolons or parentheses.
    Bad, every sentence jumps: "A café has one barista. A single line breaks the queue rules. How long is the wait?" The listener never learns what is measured, what was tried or why anything breaks.
    Good, each sentence needs the one before: "A café gets a customer every two minutes, and each drink takes two minutes. You'd expect no line at all. Yet a line forms and keeps growing. Why?\""""
@@ -202,10 +205,13 @@ def hook_check_instructions() -> str:
 
 Read the hook one sentence at a time. A sentence fails when:
 - it mentions a person, object, quantity, number or symbol that no earlier sentence (and no part of the same sentence) has introduced;
+- it uses a technical term, symbol or shorthand a newcomer would not know ("group centers", "the variance", "shifted cosets") instead of saying in plain words what the thing is;
+- it points at something only a picture would show ("the line", "the grid", "tilt", "the vertical scores") before any sentence has said what that thing is;
 - it does not follow from the sentence before it: the listener could not say why it comes next (because, so, but);
 - it states a conclusion before the setup that makes it believable;
 - a claim in it is false for the running example's actual values. Check the arithmetic;
 - it gives away a count, value or result that the video should let the viewer work out (the hook poses the problem; the scenes answer it).
+The first sentence also fails when, after hearing it, the listener still could not say what we are trying to do or find out.
 
 List every failing sentence exactly as written, with what the listener is missing or why it is false. Do not rewrite anything.
 
@@ -305,7 +311,7 @@ def narration_instructions(
         deep_block = f"""
 IN-DEPTH LECTURE (this video teaches the whole document to a student meeting it for the first time; it may run up to about 25 minutes)
 - Each scene has a role (scenes_to_write[].role). "motivate" makes the problem felt. "intuition" shows why the result should look the way it does, on the running example, before any algebra. "derive" works the derivation step by step. "apply" solves a worked example. "connect" ties a result to an earlier one or shows where it stops working.
-- A chapter's first scene (a new scenes_to_write[].chapter) orients the viewer in one or two sentences: what we now know and what is still open. It is not a recap.
+- Orient the student before every hard step. A chapter's first scene (a new scenes_to_write[].chapter), and a derive or connect scene that follows a scene with another role, opens with one or two sentences that say where we are: the earlier result this builds on (named in a few plain words) or, when the idea is new to the lecture, the problem it is for; then what this scene sets out to get and what that will let us do. Say it as the problem, never as an announcement: "So far the boundary is straight because both groups spread the same way. Let each group keep its own spread, and the boundary has to bend." and not "Now we will derive QDA." It is not a recap: no numbers or working from earlier scenes.
 - Assume what a {audience} student in this subject already knows. A prerequisite gets one sentence where it is needed, never a scene's worth, unless the document itself teaches it.
 - Depth comes from reasons, not from extra words: every formula is explained by where it comes from and what each part of it does, and every method by when to reach for it and how to use it.
 """
@@ -422,6 +428,7 @@ Composition and text:
 - Fill the frame. The main visual is the largest thing on screen: a coordinate system that is the subject of the scene uses x_length 9 to 11 and y_length 5.5 to 6.5 (6 to 7.5 by 4.5 to 5.5 when a formula shares the frame). A small diagram in a sea of black is a defect.
 - Keep one evolving picture. The main visual appears within the first two seconds and stays; later beats change it. Do not clear the screen mid-scene to start a different diagram. Dim what is not being discussed instead of deleting it.
 - The narration is heard, so the screen never repeats it: no sentences, titles, headings or captions. Text() is for labels of at most four words beside what they name; mathematics goes in MathTex, built term by term and colored to match the objects its terms describe. At most one new formula per scene, except in a derivation (brief.role "derive") or a worked example (brief.role "apply"), whose rules are below.
+- Color a formula by its parts, never by glyph position. Write it as separate strings, one for each piece that gets its own color, and color whole parts: eq = MathTex(r"\\bar{z}_1", "=", r"\\hat{w}^T \\hat{\\mu}_1", "=", "52") then eq[0].set_color(RED_C) and eq[4].set_color(RED_C). Each string must be valid TeX on its own: keep every {...} group, \\frac{..}{..} and \\left( .. \\right) inside one string. Never index a formula's glyphs (eq[0][3:5], eq[0][-2:], eq[2][0]): TeX makes more glyphs than the source shows (\\hat{w}_F^T is four), so the color lands on the wrong characters, and the pipeline deletes such lines.
 
 Layout (the frame is 14.2 by 8 units; everything stays inside x from -6.6 to 6.6 and y from -3.6 to 3.6):
 - Decide the regions first: the main picture in the centre or on one side, formulas in a column on the other side. A formula placed beside a diagram gets .scale_to_fit_width() of the space actually left between the diagram and the frame edge when it would not fit.

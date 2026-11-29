@@ -52,6 +52,7 @@ from src.pipeline_v2.rendering import RenderOutcome
 from src.pipeline_v2.revision import parse_ops
 from src.pipeline_v2.tts import NarrationAudioService
 from src.utils.ffmpeg_finder import get_ffmpeg
+from src.utils.narration_flow import overlaps
 
 
 FIXTURE = Path(__file__).parent / "fixtures" / "test_trig_3pages.pdf"
@@ -332,7 +333,22 @@ def _proposals(lesson):
     ]
 
 
-def test_write_bridges_validates_and_falls_back():
+class SequenceRouter(ScriptedRouter):
+    """Answers each call with the next reply in turn."""
+
+    def __init__(self, replies):
+        super().__init__()
+        self.replies = list(replies)
+
+    async def text(self, **kwargs):
+        self.calls.append(kwargs)
+        return ProviderResponse(
+            text=json.dumps(self.replies.pop(0)), provider="google", model=TEXT_MODEL,
+            input_units=1, output_units=1, exact_usage=True, raw={},
+        )
+
+
+def test_write_bridges_retries_refused_slots_then_drops_them():
     lesson, narration = _spine_plan(count=4)
     proposals = _proposals(lesson)
     good = "So far the circle_two looks harmless, but something about its area is still unexplained."
@@ -344,24 +360,157 @@ def test_write_bridges_validates_and_falls_back():
 
     written = asyncio.run(write_bridges(router, proposals, lesson, narration))
 
-    assert len(router.calls) == 1
-    call = router.calls[0]
-    assert (call["stage"], call["model"], call["max_output_tokens"]) == ("bridges", TEXT_MODEL, 1500)
-    assert "slot 0" not in call["prompt"]  # the opening already says the hook
-    assert "slot 1 (transition)" in call["prompt"]
-    assert "QUESTION THE NEXT PART ANSWERS: What happens to circle 2?" in call["prompt"]
-    assert HOOK in call["prompt"]  # the spine reaches the prompt
+    first, retry = router.calls
+    assert (first["stage"], first["model"], first["max_output_tokens"]) == ("bridges", TEXT_MODEL, 3000)
+    assert "slot 0" not in first["prompt"]  # the opening already says the hook
+    assert "slot 1 (transition)" in first["prompt"]
+    assert "QUESTION THE NEXT PART ANSWERS: What happens to circle 2?" in first["prompt"]
+    assert HOOK in first["prompt"]  # the spine reaches the prompt
+    # The retry asks again only for the refused slots, each told why.
+    assert "slot 1 (" not in retry["prompt"]
+    assert "slot 2 (transition)" in retry["prompt"] and "repeats the AFTER text" in retry["prompt"]
+    assert "slot 3 (transition)" in retry["prompt"] and "60 words; the limit is 45" in retry["prompt"]
+    # Refused twice: dropped, never spoken from the template.
+    assert [bridge.bridge_id for bridge in written] == ["bridge_001", "bridge_002"]
     assert written[0] == proposals[0]
     spoken = good.replace("circle_two", "circle two")  # spoken_plain
     assert written[1].text == spoken
     assert written[1].estimated_seconds == pytest.approx(len(spoken.split()) * 60.0 / 150, abs=0.01)
-    assert written[2] == proposals[2]  # repeats the next beat: template kept
-    assert written[3] == proposals[3]  # 60 words: template kept
-    assert [name for name, _ in router.events] == ["bridges_written"]
+    (event,) = [kwargs for name, kwargs in router.events if name == "bridges_written"]
+    assert set(event["dropped"]) == {"bridge_003", "bridge_004"}
 
     keyless = ScriptedRouter(error=MissingProviderKey("GEMINI_API_KEY is not configured"))
     assert asyncio.run(write_bridges(keyless, proposals, lesson, narration)) == proposals
     assert [name for name, _ in keyless.events] == ["bridges_written_by_template"]
+
+    broken = ScriptedRouter(error=ValueError("the response has no bridges list"))
+    assert asyncio.run(write_bridges(broken, proposals, lesson, narration)) == [proposals[0]]
+    assert [name for name, _ in broken.events] == ["bridges_not_written"]
+
+
+def test_write_bridges_keeps_a_fixed_retry():
+    lesson, narration = _spine_plan(count=3)
+    proposals = _proposals(lesson)
+    repeat = narration.scenes[1].beats[0].text
+    fixed = "The first circle looked simple, but nobody has said yet why its area grows so fast."
+    other = "Something about the third circle still does not add up, and it matters for the answer."
+    router = SequenceRouter([
+        {"bridges": [{"slot": 1, "text": repeat}, {"slot": 2, "text": other}]},
+        {"bridges": [{"slot": 1, "text": fixed}]},
+    ])
+
+    written = asyncio.run(write_bridges(router, proposals, lesson, narration))
+
+    assert [bridge.text for bridge in written] == [HOOK, fixed, other]
+    assert "slot 2 (" not in router.calls[1]["prompt"]
+
+
+def _lecture(roles_and_chapters):
+    """A planned in-depth lecture: one scene per (role, chapter)."""
+    scenes, narrated = [], []
+    for index, (role, chapter) in enumerate(roles_and_chapters, start=1):
+        scene_id = f"scene_{index:03d}"
+        scenes.append(LessonScene(
+            scene_id=scene_id, title=f"Part {index}", description="d",
+            learning_goal=f"Goal of part {index}", source_fact_ids=["f1"],
+            viewer_question=f"Question {index}?", role=role, chapter=chapter,
+        ))
+        narrated.append(NarratedScene(
+            scene_id=scene_id, narration="n",
+            beats=[NarrationBeat(beat_id=f"{scene_id}_b1", source_fact_ids=["f1"],
+                                 text=f"Scene {index} opens on circle {index} with its own radius.")],
+            target_words_per_minute=150, audio_duration_seconds=100.0,
+        ))
+    lesson = LessonPlan(
+        title="Circles", audience="undergraduate", objectives=["o"], scenes=scenes,
+        central_question="Why does doubling the radius quadruple the area?",
+        hook=HOOK, takeaway="Area grows with the square of the radius.",
+    )
+    return lesson, NarrationPlan(scenes=narrated)
+
+
+LECTURE = [
+    ("motivate", "A"), ("intuition", "A"), ("derive", "A"), ("apply", "A"),
+    ("derive", "B"), ("derive", "B"), ("apply", "B"), ("connect", "B"),
+    ("intuition", "C"), ("derive", "C"),
+]
+
+
+def test_lecture_bridges_introduce_chapters_and_hard_steps():
+    lesson, narration = _lecture(LECTURE)
+
+    bridges = propose_bridges(lesson, narration, planned=True)
+
+    # Opening; scene 3 (first derivation); 5 (chapter B, not 6: it continues the
+    # derivation); 8 (a connection after an example); 9 (chapter C); 10 (derive).
+    assert [(b.kind, b.before_scene_id) for b in bridges] == [
+        ("opening", "scene_001"), ("intro", "scene_003"), ("intro", "scene_005"),
+        ("intro", "scene_008"), ("intro", "scene_009"), ("intro", "scene_010"),
+    ]
+    assert bridges[0].text == HOOK
+
+
+def test_intro_prompt_carries_the_outline_and_the_next_part():
+    lesson, narration = _lecture(LECTURE)
+    proposals = propose_bridges(lesson, narration, planned=True)
+    # A third of its trigrams come from the scene before it: too many for a
+    # transition, fine for an intro that names what it builds on.
+    link = "Scene 4 opens on circle 4 with its own size, and now that size has to become a general rule for us."
+    assert 0.3 <= overlaps(link, narration.scenes[3].beats[-1].text) < 0.45
+    router = ScriptedRouter(reply={"bridges": [{"slot": 2, "text": link}]})
+
+    written = asyncio.run(write_bridges(router, proposals, lesson, narration))
+
+    prompt = router.calls[0]["prompt"]
+    assert "The lecture, part by part" in prompt and "5. Part 5 [chapter: B]: Goal of part 5" in prompt
+    assert 'NEXT PART: it starts the new chapter "B"; it is a derivation; its goal: Goal of part 5' in prompt
+    assert "- intro:" in prompt
+    assert link in [bridge.text for bridge in written]
+
+
+def test_priority_selection_favours_chapters_and_hard_steps():
+    lesson, _ = _lecture(LECTURE)
+    bridges = [
+        BridgeProposal(bridge_id=f"bridge_{n:03d}", kind=kind, before_scene_id=f"scene_{scene:03d}",
+                       text="t", estimated_seconds=10.0, approved=True)
+        for n, (kind, scene) in enumerate(
+            [("opening", 1), ("intro", 3), ("intro", 5), ("intro", 8), ("intro", 9), ("intro", 10)],
+            start=1,
+        )
+    ]
+
+    selection = presenter.select_bridges(
+        bridges, lesson, seconds_of=lambda b: b.estimated_seconds, max_seconds=30.0,
+    )
+
+    # The opening, then the two chapter intros (scenes 5 and 9), in video order;
+    # first-come would have taken scenes 1, 3 and 5.
+    assert selection.chosen == ["bridge_001", "bridge_003", "bridge_005"]
+    assert selection.left_out == {
+        "bridge_002": "presenter_seconds", "bridge_004": "presenter_seconds",
+        "bridge_006": "presenter_seconds",
+    }
+    by_dollars = presenter.select_bridges(
+        bridges, lesson, seconds_of=lambda b: 1.0, max_seconds=100.0,
+        cost_of=lambda b: 1.0, max_usd=2.0,
+    )
+    assert by_dollars.chosen == ["bridge_001", "bridge_003"]
+    assert set(by_dollars.left_out.values()) == {"budget"}
+
+
+def test_presenter_hold_covers_expected_cost_and_one_retake():
+    texts = ["One short line for the presenter.", " ".join(["word"] * 30)]
+    bridges = [BridgeProposal(bridge_id=f"b{i}", kind="intro", before_scene_id="s", text=text,
+                              estimated_seconds=5.0) for i, text in enumerate(texts)]
+    omni = SimpleNamespace(name="gemini", estimated_cost_usd=lambda request: omni_cost_usd(request.text))
+
+    hold = presenter.presenter_hold_usd(bridges, omni)
+
+    expected = [omni_cost_usd(text) / presenter.OMNI_RETAKE_ALLOWANCE for text in texts]
+    assert hold == pytest.approx(sum(expected) + max(
+        omni_cost_usd(text) - cost for text, cost in zip(texts, expected)
+    ))
+    assert presenter.presenter_hold_usd([], omni) == 0.0
 
 
 # 6 ─────────────────────────────────────────────────────────────────────────
@@ -614,3 +763,26 @@ def test_presenter_off_unchanged(harness, two_bridges, tmp_path):
         cursor += segment["duration_seconds"]
     started = [e for e in _named(run_dir, "task_started") if e["task_id"] == "final-compose"]
     assert started and "presenter" not in json.dumps(started)
+
+
+def test_short_quiet_clip_is_brought_to_narration_loudness(tmp_path):
+    # A 5 s clip as quiet as real Omni takes (-20 to -23 LUFS): one-pass
+    # loudnorm left such clips near -17.8 LUFS, which the delivery gate flags.
+    raw = tmp_path / "raw.mp4"
+    raw.parent.mkdir(parents=True, exist_ok=True)
+    _ffmpeg("-f", "lavfi", "-i", "color=c=0x0B0B0B:s=1280x720:r=24:d=5",
+            "-f", "lavfi", "-i", "sine=frequency=220:duration=5",
+            "-af", "volume=-12dB", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            "-shortest", str(raw))
+    from src.utils import media_probe
+
+    before = media_probe.measure_loudness(str(raw))
+    assert before is not None and before.integrated < -20
+
+    out = tmp_path / "branded.mp4"
+    presenter._brand_clip(raw, out, tmp_path, 1280, 720, 30, "test clip")
+
+    after = media_probe.measure_loudness(str(out))
+    assert after is not None
+    assert abs(after.integrated - (-16.0)) <= 1.0, after
+    assert after.true_peak <= -1.0, after

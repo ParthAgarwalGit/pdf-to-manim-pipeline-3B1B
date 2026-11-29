@@ -369,7 +369,11 @@ class SceneResult(BaseModel):
 
 
 # In-depth lecture defaults, applied when the caller did not set them.
-DEEP_MAX_COST_USD = 15.0
+# 120 s of presenter lets the opening, every chapter intro and the hard-step
+# intros render; at $15 the 60 s cap left later chapters with none, and $20
+# keeps the visual check's share about where it was beside that presenter.
+DEEP_MAX_COST_USD = 20.0
+DEEP_MAX_PRESENTER_SECONDS = 120.0
 DEEP_PREVIEW_TIMEOUT_SECONDS = 240
 DEEP_RENDER_TIMEOUT_SECONDS = 1200
 
@@ -436,13 +440,15 @@ class PipelineV2Config(BaseModel):
 
     @model_validator(mode="after")
     def apply_mode_defaults(self) -> "PipelineV2Config":
-        """A deep lecture gets more scenes, budget and render time unless they were set."""
+        """A deep lecture gets more scenes, budget, presenter time and render time unless set."""
 
         if self.mode == "deep":
             if "max_scenes" not in self.model_fields_set:
                 self.max_scenes = MAX_V2_SCENES
             if "max_cost_usd" not in self.model_fields_set:
                 self.max_cost_usd = DEEP_MAX_COST_USD
+            if "max_presenter_seconds" not in self.model_fields_set:
+                self.max_presenter_seconds = DEEP_MAX_PRESENTER_SECONDS
             self.preview_timeout_seconds = max(self.preview_timeout_seconds, DEEP_PREVIEW_TIMEOUT_SECONDS)
             self.render_timeout_seconds = max(self.render_timeout_seconds, DEEP_RENDER_TIMEOUT_SECONDS)
         return self

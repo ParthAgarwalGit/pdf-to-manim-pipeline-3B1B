@@ -60,7 +60,9 @@ from .planning import (
 )
 from .presenter import (
     BRIDGES_PROMPT_VERSION,
+    PRESENTER_MAX_BUDGET_SHARE,
     BridgeProposal,
+    BridgeSelection,
     PresenterBudget,
     PresenterClip,
     PresenterRenderError,
@@ -71,12 +73,16 @@ from .presenter import (
     bridge_fingerprint,
     bridge_scene,
     build_presenter,
+    expected_clip_seconds,
+    expected_cost_usd,
     interleave_segments,
     load_bridges,
     merge_proposals,
+    presenter_hold_usd,
     presenter_usd_per_second,
     propose_bridges,
     save_bridges,
+    select_bridges,
     write_bridges,
 )
 from .prompt_text import BEAT_FIX_MAX_EXTRA_WORDS, DEFAULT_VOICE
@@ -129,8 +135,9 @@ from src.utils.fingerprints import lexicon_for
 
 
 T = TypeVar("T")
-# A hook rewrite, then at most one more that fixes only the first one's shape.
-HOOK_REWRITE_ATTEMPTS = 2
+# A hook rewrite, then at most two more, each told what the checks of the
+# last one still found (its shape and, in revise mode, its flow).
+HOOK_REWRITE_ATTEMPTS = 3
 # Words a beat fix may add beyond the BEAT_FIX_MAX_EXTRA_WORDS it is asked for:
 # the model counts loosely, but a fix much longer than asked is rejected.
 BEAT_FIX_WORD_TOLERANCE = 5
@@ -175,6 +182,9 @@ class PipelineV2:
         # refused configuration fails before any paid call.
         self.presenter_settings: Optional[PresenterSettings] = None
         self.presenter_provider: Any = None
+        # The bridge ids chosen to render, set when the bridges are settled
+        # (before any scene spends money) together with the presenter hold.
+        self._presenter_plan: Optional[BridgeSelection] = None
 
     def run(self, input_pdf: str | Path, *, run_dir: Optional[str | Path] = None) -> RunResult:
         input_path = Path(input_pdf).resolve()
@@ -594,6 +604,11 @@ class PipelineV2:
                 result.status = RunStatus.SUCCESS
                 result.message = "Dry run completed through grounded narration planning."
                 return self._finalize(input_path, result)
+            if self.presenter_provider is not None and self.config.enable_render:
+                # Chosen now, before any scene spends: the presenter renders
+                # last, and its share of the budget is kept back from the
+                # optional visual polish so it can never be left with nothing.
+                self._presenter_plan = self._plan_presenter(bridges, lesson, narration)
 
             scene_dirs = {
                 scene.scene_id: run_dir / "scenes" / scene.scene_id for scene in narration.scenes
@@ -1030,14 +1045,20 @@ class PipelineV2:
         run_dir: Path,
         scene_ids: set[str],
     ) -> dict[str, tuple[BridgeProposal, PresenterClip]]:
-        """Render approved bridges one at a time within the presenter-seconds cap.
+        """Render the planned bridges one at a time within the presenter-seconds cap.
 
-        A bridge that does not fit the cap or the dollar budget is skipped and
-        the run continues. An approved opening that cannot be rendered becomes
-        a title card over TTS of its text, so the hook is still spoken.
+        Which bridges render was chosen by importance when the bridges were
+        settled (``_plan_presenter``); the rest are skipped, as is one that
+        would still pass the cap or the dollar budget, and the run continues.
+        An approved opening that cannot be rendered becomes a title card over
+        TTS of its text, so the hook is still spoken.
         """
         provider = self.presenter_provider
         settings = self.presenter_settings
+        plan = self._presenter_plan
+        if plan is None:
+            plan = self._plan_presenter(bridges, lesson, narration)
+        selected = set(plan.chosen)
         budget = PresenterBudget(self.config.max_presenter_seconds)
         clips: dict[str, tuple[BridgeProposal, PresenterClip]] = {}
         records: list[dict[str, Any]] = []
@@ -1070,12 +1091,27 @@ class PipelineV2:
                     reason="hook_in_narration",
                 )
                 continue
-            if budget.would_exceed(bridge.estimated_seconds):
+            expected = expected_clip_seconds(bridge, provider.name)
+            if bridge.bridge_id not in selected:
+                reason = plan.left_out.get(bridge.bridge_id, "presenter_seconds")
+                record.update(status="skipped", reason=reason)
+                self.artifacts.event(
+                    "presenter_skipped", stage="presenter", scene_id=bridge.bridge_id,
+                    message=(
+                        f"{bridge.bridge_id} was left out: the opening, chapter intros and hard "
+                        + (f"steps fill the {budget.max_seconds:g}s presenter cap first."
+                           if reason == "presenter_seconds" else
+                           f"steps take the presenter's share of the ${self.config.max_cost_usd:g} "
+                           "run budget first.")
+                    ),
+                    reason=reason,
+                )
+            elif budget.would_exceed(expected):
                 record.update(status="skipped", reason="presenter_seconds")
                 self.artifacts.event(
                     "presenter_skipped", stage="presenter", scene_id=bridge.bridge_id,
                     message=(
-                        f"{bridge.bridge_id} ({bridge.estimated_seconds:.1f}s) would pass the "
+                        f"{bridge.bridge_id} ({expected:.1f}s) would pass the "
                         f"{budget.max_seconds:g}s presenter cap; skipped."
                     ),
                     reason="presenter_seconds",
@@ -1120,14 +1156,66 @@ class PipelineV2:
             if clip is not None:
                 record["seconds"] = round(clip.duration_seconds, 3)
                 clips[bridge.bridge_id] = (bridge, clip)
+        held = self.store.presenter_hold_usd
+        self.store.set_presenter_hold(0.0)  # the presenter is done with it
         self.artifacts.write_json(PRESENTER_RENDER_FILE, {
             "provider": provider.name,
             "voice": settings.voice if provider.name == "gemini" else settings.voice_id,
             "max_presenter_seconds": budget.max_seconds,
             "presenter_seconds": round(budget.spent_seconds, 3),
+            "planned": plan.chosen,
+            "held_usd": round(held, 4),
             "bridges": records,
         })
         return clips
+
+    def _plan_presenter(
+        self, bridges: list[BridgeProposal], lesson: LessonPlan, narration: NarrationPlan,
+    ) -> BridgeSelection:
+        """Choose the bridges to render and keep their money back.
+
+        The cap goes to the most important bridges (the opening, then chapter
+        intros, then hard steps), not to the first ones in the video, and to
+        at most PRESENTER_MAX_BUDGET_SHARE of the run budget. What the chosen
+        bridges still need is held in the run store: visual QA, repairs and
+        redesigns (which skip a step when money runs out) cannot spend it, so
+        the presenter, which renders after every scene, is never left with
+        nothing. Clips already made (a resume or a retry) need no money.
+        """
+        provider = self.presenter_provider
+        settings = self.presenter_settings
+        candidates = [
+            bridge for bridge in bridges
+            if not (bridge.kind == "opening" and _speaks_hook(lesson, narration))
+        ]
+        plan = select_bridges(
+            candidates, lesson,
+            seconds_of=lambda bridge: expected_clip_seconds(bridge, provider.name),
+            max_seconds=self.config.max_presenter_seconds,
+            cost_of=lambda bridge: expected_cost_usd(bridge, provider),
+            max_usd=PRESENTER_MAX_BUDGET_SHARE * self.config.max_cost_usd,
+        )
+        chosen = set(plan.chosen)
+        pending = [
+            bridge for bridge in candidates
+            if bridge.bridge_id in chosen
+            and self.store.successful_task_output(
+                f"presenter-{bridge.bridge_id}-{_digest(bridge_fingerprint(bridge, settings))}"
+            ) is None
+        ]
+        hold = presenter_hold_usd(pending, provider)
+        self.store.set_presenter_hold(hold)
+        approved = sum(bridge.approved for bridge in bridges)
+        self.artifacts.event(
+            "presenter_planned", stage="presenter",
+            message=(
+                f"{len(plan.chosen)} of {approved} approved bridge(s) will render within the "
+                f"{self.config.max_presenter_seconds:g}s presenter cap; ${hold:.2f} of the run "
+                "budget is kept for them."
+            ),
+            planned=plan.chosen, held_usd=round(hold, 4), left_out=plan.left_out,
+        )
+        return plan
 
     async def _presenter_clip(
         self,
@@ -1187,7 +1275,10 @@ class PipelineV2:
                 raise
             actual = 0.0
             if call_id is not None and not clip.detail.get("cached"):
-                actual = round(clip.duration_seconds * presenter_usd_per_second(provider.name), 6)
+                # Omni bills the requested length of every take it generated;
+                # a provider that does not say so is billed for the clip.
+                billed = float(clip.detail.get("billed_seconds") or clip.duration_seconds)
+                actual = round(billed * presenter_usd_per_second(provider.name), 6)
             if call_id is not None:
                 self.store.settle_call(
                     call_id, actual_usd=actual, input_units=0,
@@ -1627,7 +1718,7 @@ class PipelineV2:
         if not problems and not flow:
             return lesson
         return await self._rewrite_hook(
-            planner, lesson, problems + flow, "hook-rewrite", prefer_rewrite=bool(flow),
+            planner, lesson, problems + flow, "hook-rewrite", flow_breaks=len(flow),
         )
 
     async def _rewrite_hook(
@@ -1637,22 +1728,33 @@ class PipelineV2:
         problems: list[str],
         task_id: str,
         *,
-        prefer_rewrite: bool = False,
+        flow_breaks: int = 0,
     ) -> LessonPlan:
-        """Rewrite the hook to fix ``problems``; once more if the rewrite misses the shape.
+        """Rewrite the hook to fix ``problems``; again while the rewrite still has problems.
 
         A hook is never trimmed to fit: cutting sentences out of a chain of
         reasoning is what makes it stop following, so it is rewritten whole.
-        The second request only fixes the first rewrite's checkable shape
-        (length, punctuation), keeping its reasoning. ``prefer_rewrite`` (the
-        planned hook does not follow): any rewrite beats it, the one with the
-        fewest shape problems winning; otherwise a rewrite must not fail more
-        shape checks than the planned hook.
+        Every rewrite gets the shape checks and, when the script review is
+        "revise", the same sentence-by-sentence flow check as the planned hook.
+        Rewrites used to ship unchecked, and squeezing a long hook under the
+        word limit is exactly what broke them ("Splitting the group centers
+        seems obvious ... Why should spread tilt the line?"). The next request
+        lists what is still wrong. ``flow_breaks``: how many of ``problems``
+        are flow breaks of the planned hook.
+
+        With the flow check, candidates rank by flow breaks first and shape
+        problems second (a hook that makes sense beats a short one that does
+        not), and a rewrite replaces the planned hook only if it ranks better,
+        or equal when the planned hook did not follow. Without it, a rewrite
+        must not fail more shape checks than the planned hook, unless the
+        planned hook did not follow.
         """
 
         presenter = planner.presenter_opens
+        recheck = getattr(self.config, "script_review", "off") == "revise"
         original = len(hook_problems(lesson.hook, presenter))
-        best: Optional[tuple[int, str]] = None
+        original_key = (flow_breaks, original)
+        best: Optional[tuple[tuple[int, int], str]] = None
         attempts: list[dict[str, Any]] = []
         current, asked = lesson, list(problems)
         for attempt in range(1, HOOK_REWRITE_ATTEMPTS + 1):
@@ -1675,15 +1777,21 @@ class PipelineV2:
             if not hook or hook == current.hook:
                 attempts.append({"hook": hook, "problems": None})
                 break
-            remaining = hook_problems(hook, presenter)
+            candidate = lesson.model_copy(update={"hook": hook})
+            shape = hook_problems(hook, presenter)
+            flow = await self._recheck_hook(planner, candidate, attempt_id) if recheck else []
+            remaining = shape + flow
             attempts.append({"hook": hook, "problems": remaining})
-            if (prefer_rewrite or len(remaining) <= original) and (
-                best is None or len(remaining) <= best[0]
-            ):
-                best = (len(remaining), hook)
+            key = (len(flow), len(shape))
+            if recheck:
+                acceptable = key < original_key or (key == original_key and flow_breaks > 0)
+            else:
+                acceptable = flow_breaks > 0 or len(shape) <= original
+            if acceptable and (best is None or key <= best[0]):
+                best = (key, hook)
             if not remaining:
                 break
-            current, asked = lesson.model_copy(update={"hook": hook}), remaining
+            current, asked = candidate, remaining
         kept = best is not None
         self.artifacts.event(
             "hook_rewritten" if kept else "hook_rewrite_rejected", stage="lesson",
@@ -1697,6 +1805,26 @@ class PipelineV2:
             attempts=attempts,
         )
         return lesson.model_copy(update={"hook": best[1]}) if kept else lesson
+
+    async def _recheck_hook(
+        self, planner: PlanningService, candidate: LessonPlan, attempt_id: str,
+    ) -> list[str]:
+        """The flow check of a rewritten hook, as a checkpointed task."""
+
+        async def check() -> dict[str, list[str]]:
+            return {"problems": await planner.check_hook(candidate)}
+
+        data = await self._task(
+            f"{attempt_id}-check", "lesson", None,
+            {"hook": candidate.hook, "central_question": candidate.central_question,
+             "running_example": candidate.running_example.model_dump(mode="json"),
+             "prompt_version": HOOK_PROMPT_VERSION,
+             "structured_output_version": STRUCTURED_OUTPUT_VERSION,
+             "provider": PLANNING_PROVIDER, "model": PLANNING_MODEL},
+            check,
+            dependencies=["lesson"],
+        )
+        return [str(item) for item in data.get("problems") or []]
 
     async def _contract_task(
         self,

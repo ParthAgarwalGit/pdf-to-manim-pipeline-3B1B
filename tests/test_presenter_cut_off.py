@@ -76,8 +76,13 @@ def takes(tmp_path_factory):
 def test_long_lines_get_room_to_finish():
     # A 34-word hook was requested as 13 s and ran out of time; it now gets the longest clip.
     assert clip_seconds(" ".join(["word"] * 34)) == MAX_CLIP_SECONDS
-    hook = " ".join(["word"] * HOOK_MAX_WORDS_PRESENTER)
-    assert len(split_for_clips(hook)) == 1 and clip_seconds(hook) < MAX_CLIP_SECONDS
+    # The longest presenter hook, a chain of four sentences, is spoken in at
+    # most two clips cut at a sentence end, each with room for a longer retake.
+    sentence = " ".join(["word"] * (HOOK_MAX_WORDS_PRESENTER // 4 - 1))
+    hook = " ".join([f"{sentence} end."] * 3 + [f"{sentence} end?"])
+    assert len(hook.split()) == HOOK_MAX_WORDS_PRESENTER
+    chunks = split_for_clips(hook)
+    assert len(chunks) <= 2 and all(clip_seconds(chunk) < MAX_CLIP_SECONDS for chunk in chunks)
     text = " ".join(f"Sentence number {i} has exactly seven words." for i in range(12))
     assert all(clip_seconds(chunk) <= MAX_CLIP_SECONDS for chunk in split_for_clips(text))
 

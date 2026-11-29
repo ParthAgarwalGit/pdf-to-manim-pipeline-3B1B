@@ -65,9 +65,9 @@ except ImportError:  # pragma: no cover - compatibility with older PyMuPDF
     import fitz as pymupdf
 
 
-PROMPT_VERSION = "v2.7.1-brief-coverage"
-NARRATION_PROMPT_VERSION = "v2.8.1-voice"
-HOOK_PROMPT_VERSION = "hook-3-no-spoilers"
+PROMPT_VERSION = "v2.7.2-plain-hook"
+NARRATION_PROMPT_VERSION = "v2.8.2-orient"
+HOOK_PROMPT_VERSION = "hook-4-plain-recheck"
 BEAT_FIX_PROMPT_VERSION = "beat-fix-1"
 NARRATION_BATCH_SIZE = 5
 MAX_SPINE_MOTIFS = 4

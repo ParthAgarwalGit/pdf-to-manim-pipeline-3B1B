@@ -98,3 +98,32 @@ def test_full_artifacts_redact_secrets(monkeypatch, tmp_path):
     all_text = "\n".join(path.read_text(encoding="utf-8") for path in tmp_path.rglob("*") if path.is_file())
     assert "sk-super-secret-value" not in all_text
     assert "[REDACTED]" in all_text
+
+
+def test_presenter_hold_binds_only_optional_polish(tmp_path):
+    store = RunStore(tmp_path / "run.db", 10.0)
+
+    def reserve(call_id, stage, amount, task_id="task"):
+        store.reserve_call(call_id, task_id=task_id, scene_id=None, stage=stage,
+                           provider="google", model="m", amount_usd=amount)
+
+    reserve("code", "code_generation", 4.0)
+    store.set_presenter_hold(5.0)
+    # Visual QA, repairs and redesigns may not touch the $5 kept back...
+    for stage, task_id in (("visual_qa", "task"), ("vision_repair", "task"),
+                           ("code_generation", "code-scene_01-redesign")):
+        with pytest.raises(BudgetExceeded, match=r"\$5.00 is kept for the presenter"):
+            reserve(f"{stage}-{task_id}", stage, 1.5, task_id)
+    reserve("qa-small", "visual_qa", 1.0)
+    # ...but required work and the presenter itself may.
+    reserve("tts", "tts", 1.5)
+    assert store.unspent_presenter_hold() == pytest.approx(5.0)
+    reserve("presenter-1", "presenter", 2.0)
+    assert store.unspent_presenter_hold() == pytest.approx(3.0)
+    store.settle_call("presenter-1", actual_usd=1.0, input_units=0, output_units=0, exact=False)
+    assert store.unspent_presenter_hold() == pytest.approx(4.0)
+    with pytest.raises(BudgetExceeded):
+        reserve("qa-late", "visual_qa", 0.6)  # 4 + 1 + 1.5 + 1 + 4 held = 11.5
+    store.set_presenter_hold(0.0)
+    reserve("qa-after", "visual_qa", 0.6)
+    store.close()
