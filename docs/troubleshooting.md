@@ -84,6 +84,8 @@ each line; the details are in:
 | `delivery_report.json` | A clip failed sync, loudness, silence or clipped-speech checks. The scene id and time range are given |
 | `presenter/render.json` (`problems`) | A planned presenter bridge did not reach the screen (budget, failure, title-card fallback, template text) |
 | Summary line "Opening hook: ..." | The hook still has a sentence a first-time listener may not follow after its rewrites |
+| Summary line "scene_XX: ... preview resolution" | Its full-quality render failed twice, so the scene shows its lower-resolution preview. `pdf2manim retry-scenes RUN_DIR scene_XX` renders it again |
+| "N of M scenes used static source-page fallback" | No version of the scene rendered after repairs and a redesign. Retry it with `pdf2manim retry-scenes RUN_DIR scene_XX` |
 
 ## Render sandbox (`--render-sandbox docker`)
 

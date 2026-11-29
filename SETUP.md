@@ -126,7 +126,10 @@ A run is marked **needs review** (rather than silently shipping a flaw) when a c
   from the source, so the colour would land on the wrong characters).
 - **Render**: every preview is traced for text overlaps, objects leaving the frame and
   formula parts drawn in two colours, then watched frame by frame by a vision model;
-  confirmed defects go to repair, then one redesign.
+  confirmed defects go to repair, then one redesign. A scene that does not render is
+  repaired against each new error (a slow render names its slowest animation), then
+  redesigned; a failed full-quality render is tried once more, then the scene uses its
+  preview. A static page of the notes is the last resort.
 - **Delivery**: every clip is checked for audio/video sync, loudness, long silences and
   speech that touches a clip's first or last frame; the final video for drift.
 - **Presenter**: every planned bridge must reach the screen.

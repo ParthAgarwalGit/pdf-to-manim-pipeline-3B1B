@@ -26,7 +26,7 @@ from .directives import (
 )
 from src.schemas.directives import ProfessorDirectives
 from src.utils.render_sandbox import RenderSandboxConfig
-from .generation import CODE_PROMPT_VERSION, CodeGenerationService
+from .generation import CODE_PROMPT_VERSION, RENDER_FAILURE_PREFIX, CodeGenerationService
 from .instrumentation import deinstrument_scene_code
 from .media import compose_scene, concatenate, inspect_av, source_page_fallback
 from .models import (
@@ -154,6 +154,8 @@ PRESENTER_RENDER_FILE = "presenter/render.json"
 REVIEW_FINDING_CODES = VISUAL_ERROR_CODES | {"FORMULA_SPLIT_COLOR"}
 # Repairs after the look at the final render finds what the preview look missed.
 FINAL_REPAIRS_PER_SCENE = 2
+# A scene shown at preview resolution because its full-quality render failed twice.
+PREVIEW_RENDER_STATUS = "PREVIEW_RENDER"
 
 
 class PipelineV2:
@@ -900,6 +902,16 @@ class PipelineV2:
                 [f"Presenter: {problem}" for problem in self._presenter_problems],
                 f"{len(self._presenter_problems)} planned presenter bridge(s) did not reach the "
                 "screen; inspect presenter/render.json.",
+            )
+            preview_scenes = [
+                scene.scene_id for scene in result.scene_results if scene.status == PREVIEW_RENDER_STATUS
+            ]
+            self._flag_for_review(
+                result, "preview_render_review_needed", "high_render",
+                [f"{scene_id}: the full-quality render failed twice; it is shown at preview resolution."
+                 for scene_id in preview_scenes],
+                f"{len(preview_scenes)} scene(s) use their lower-resolution preview; "
+                "retry them with pdf2manim retry-scenes.",
             )
             self._flag_for_review(
                 result, "hook_review_needed", "lesson",
@@ -2150,6 +2162,20 @@ class PipelineV2:
                         )
                         if self.config.verifier_mode == "audit":
                             self._log_audit_outcome(scene_id, "repair_preview", repaired)
+                        if not _renders(candidate) and not _renders(repaired):
+                            # Neither version runs, so nothing is lost by moving on:
+                            # the next repair works from the newest code and its
+                            # newest error. A Hydrograph scene whose syntax error
+                            # was fixed but then timed out was given up on here.
+                            self.artifacts.event(
+                                "repair_continued", stage="vision_repair", scene_id=scene_id,
+                                message="The repaired scene still does not render; repairing its new error.",
+                                before_codes=sorted({item.code for item in candidate.findings}),
+                                after_codes=sorted({item.code for item in repaired.findings}),
+                                repair_attempt=repair_attempt,
+                            )
+                            candidate_code, candidate, candidate_task = repaired_code, repaired, preview_task
+                            continue
                         # A defect seen mid-animation can be fixed without changing
                         # the frames taken at beat ends; fewer confirmed defects in
                         # the new video is a visual change too.
@@ -2193,15 +2219,22 @@ class PipelineV2:
             selected_code, selected, selected_preview_task, result.repaired = await improve(
                 code, original, f"preview-{scene_id}-00", "", self.config.max_repairs_per_scene,
             )
-            if (
-                getattr(self.config, "visual_qa", False) and self.config.repair == "eligible"
-                and code_mode == "generate" and _visual_errors(selected)
+            unrenderable = not _renders(selected)
+            if self.config.repair == "eligible" and code_mode == "generate" and (
+                unrenderable
+                or (getattr(self.config, "visual_qa", False) and _visual_errors(selected))
             ):
-                # Repairs could not clear what a viewer would see: one fresh
-                # design that is told what to avoid, kept only if it is better.
-                defects = [
-                    item.message for item in selected.findings if item.code in VISUAL_ERROR_CODES
-                ]
+                # Repairs could not clear what a viewer would see, or could not
+                # make the scene render at all: one fresh design that is told
+                # what to avoid, kept only if it is better.
+                defects = (
+                    [
+                        RENDER_FAILURE_PREFIX + item.message[:400]
+                        for item in selected.findings if item.severity == "error"
+                    ][:3] or [RENDER_FAILURE_PREFIX + (selected.error or "unknown error")[:400]]
+                    if unrenderable else
+                    [item.message for item in selected.findings if item.code in VISUAL_ERROR_CODES]
+                )
                 redesign_task = f"code-{scene_id}-redesign"
                 redesign_preview_task = f"preview-{scene_id}-redesign"
                 try:
@@ -2303,14 +2336,35 @@ class PipelineV2:
                         dependencies=[selected_preview_task],
                     )
                 final_render = _outcome(final_data)
+                final_dir, final_task = scene_dir / "final-render", f"render-{scene_id}"
+                if not _renders(final_render) and not _timed_out(final_render):
+                    # The preview of this code ran, so a failed full-quality
+                    # render is often passing (memory, a stopped process): once more.
+                    self.artifacts.event(
+                        "high_render_retry", stage="high_render", scene_id=scene_id,
+                        message=f"The full-quality render failed; rendering once more. {(final_render.error or '')[:300]}",
+                    )
+                    final_dir, final_task = scene_dir / "final-render-retry", f"render-{scene_id}-retry"
+                    async with self._render_limit:
+                        retry_data = await self._task(
+                            final_task, "high_render", scene_id,
+                            {"code": _hash_text(selected_code), "quality": self.config.quality,
+                             "verifier_version": VERIFIER_VERSION},
+                            lambda: asyncio.to_thread(
+                                self.renderer.render, selected_code, contract, timed_scene,
+                                final_dir, quality=self.config.quality,
+                                timeout_seconds=self.config.render_timeout_seconds,
+                            ),
+                            dependencies=[f"render-{scene_id}"],
+                        )
+                    final_render = _outcome(retry_data)
                 self._check_notation(selected_code, final_render)
-                if getattr(self.config, "visual_qa", False):
+                if getattr(self.config, "visual_qa", False) and _renders(final_render):
                     # A second, independent look at the video the viewer gets:
                     # one look at the low-quality preview missed real overlaps
                     # in 3 of 11 scenes that a look at the final render found.
                     await self._visual_check(
-                        generator, scene_id, final_render, "final", scene_dir / "final-render",
-                        f"render-{scene_id}",
+                        generator, scene_id, final_render, "final", final_dir, final_task,
                     )
                     seen_late = [item for item in final_render.findings if item.code in VISUAL_ERROR_CODES]
                     if seen_late and self.config.repair == "eligible":
@@ -2335,7 +2389,7 @@ class PipelineV2:
                                             scene_dir / "final-render-2", quality=self.config.quality,
                                             timeout_seconds=self.config.render_timeout_seconds,
                                         ),
-                                        dependencies=[fixed_task],
+                                        dependencies=[fixed_task, final_task],
                                     )
                                 rerendered = _outcome(rerender_data)
                                 self._check_notation(fixed_code, rerendered)
@@ -2384,7 +2438,21 @@ class PipelineV2:
                 result.render_video_path = str(render_path)
                 if not final_acceptable and self.config.policy == "strict":
                     raise RuntimeError(final_render.error or "High-quality render failed")
-                if not final_acceptable and _source_fallback_allowed(
+                # The animated preview of the same code beats a static page.
+                preview_used = (
+                    not final_acceptable and bool(selected.video_path)
+                    and Path(str(selected.video_path)).is_file()
+                    and _render_acceptable(selected, self.config.verifier_mode, self.config.policy)
+                )
+                if preview_used:
+                    self.artifacts.event(
+                        "high_render_preview_used", stage="high_render", scene_id=scene_id,
+                        message=(
+                            "The full-quality render failed twice; the scene uses its "
+                            f"lower-resolution preview instead of a static page. {(final_render.error or '')[:300]}"
+                        ),
+                    )
+                if not final_acceptable and not preview_used and _source_fallback_allowed(
                     self.config.policy, timed_scene.audio_path
                 ):
                     page = _fallback_page(lesson_scene.source_fact_ids, source)
@@ -2421,7 +2489,9 @@ class PipelineV2:
                     result.final_video_path = str(render_path.resolve())
                 result.success = True
                 retained_findings = bool(final_render.findings)
-                if (
+                if preview_used:
+                    result.status = PREVIEW_RENDER_STATUS
+                elif (
                     self.config.verifier_mode == "enforce"
                     and self.config.policy == "standard"
                     and retained_findings
@@ -2874,6 +2944,15 @@ def _repair_code_unchanged(original_code: str, repaired_code: str) -> bool:
 
 def _repair_improves(original: RenderOutcome, repaired: RenderOutcome) -> bool:
     return _quality(repaired) < _quality(original)
+
+
+def _renders(outcome: RenderOutcome) -> bool:
+    """The code passed the static checks and Manim produced a video."""
+    return _quality(outcome)[0] == 0
+
+
+def _timed_out(outcome: RenderOutcome) -> bool:
+    return any(item.code == "RENDER_TIMEOUT" for item in outcome.findings)
 
 
 def _visual_errors(outcome: RenderOutcome) -> int:

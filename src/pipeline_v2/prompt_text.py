@@ -461,6 +461,8 @@ How to fix each kind of finding (object names in findings are variable names in 
 - VISUAL_CUT_OFF: seen in the rendered video: part of an object leaves the frame at that time, often at the end of a move or as a group grows. Keep every position it reaches inside x from -6.6 to 6.6 and y from -3.6 to 3.6: shift or scale the group, or shorten the move.
 - VISUAL_CROWDED: objects pile up at that time. Spread them out or fade what the narration has finished with.
 - FORMULA_SPLIT_COLOR or VISUAL_SPLIT_COLOR: one number, word or symbol of a formula is drawn in two colors because its characters were colored by position. Rebuild that formula from separate strings, one per piece that gets its own color (MathTex(r"\\bar{z}_1", "=", "52")), color whole parts (eq[2].set_color(...)), and remove every coloring or highlight that indexes glyphs (eq[0][3:5], eq[0][-2:]).
+- RENDER_TIMEOUT: the scene took too long to draw; the message names the slowest animation and its time per frame. The cause is work repeated every frame: an always_redraw or add_updater that rebuilds a plot (axes.plot, get_area, get_riemann_rectangles), text or formulas (MathTex, Text, DecimalNumber with many digits), dashed lines or many objects. Build heavy objects once and only move or recolor them in updaters, give plots a modest number of points, or animate between a few precomputed states with Transform. Keep the same story and beat timing.
+- SYNTAX_ERROR or MANIM_RENDER_FAILED: the code did not run; the message gives the error. Return the whole scene as valid Python only, with no prose before or after it.
 Fix every listed finding, starting with the first; change nothing else."""
 
 
