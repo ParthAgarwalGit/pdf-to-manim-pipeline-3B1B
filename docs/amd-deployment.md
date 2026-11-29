@@ -10,7 +10,7 @@ The pipeline is a **heterogeneous** system, and the split is deliberate:
 | Work | Where it runs | Why |
 |---|---|---|
 | **Manim rendering + FFmpeg encoding** (the compute bulk — dozens of scenes per document, parallelized) | **AMD Developer Cloud** (AMD EPYC CPUs; optional AMD GPU, see below) | This is the majority of wall-clock compute. It's deterministic and quality-neutral, so it belongs on AMD. |
-| Frontier reasoning: script, storyboard, vision/OCR, Manim code generation | Frontier models via API (gpt-5, claude) | These decide output quality. Swapping them for weaker open models would degrade the videos, so they are intentionally left on the frontier API. |
+| Frontier reasoning: lesson plan, narration, vision/OCR, Manim code generation, visual QA | Gemini via API | These decide output quality. Swapping them for weaker open models would degrade the videos, so they are intentionally left on the frontier API. |
 
 The honest claim this supports: **the video-generation pipeline runs on AMD
 Developer Cloud; frontier models are used only for the reasoning/codegen step
@@ -86,7 +86,7 @@ AST gates (`ManimCodeValidatorAgent`, `StaticManimVerifier`) screen out known
 dangerous constructs, but a denylist can't be complete: Manim's own
 `SVGMobject`/`ImageMobject` read arbitrary files, and `import manim` reaches
 helpers the gate doesn't model. So the code also runs isolated, in one of two
-modes (`--render-sandbox`, or `PipelineConfig.render_sandbox`):
+modes (`--render-sandbox`):
 
 | Mode | What generated code gets |
 |---|---|
@@ -100,7 +100,6 @@ verifier.
 ```bash
 docker build -t pdf2manim:latest .     # the render image (never pulled: --pull never)
 pdf2manim convert paper.pdf --render-sandbox docker
-# or: RENDER_SANDBOX=docker pdf2manim convert paper.pdf
 # other image: --sandbox-image my-render-image:tag
 #   (needs python + manim + LaTeX + the src package + coreutils `timeout`)
 ```
