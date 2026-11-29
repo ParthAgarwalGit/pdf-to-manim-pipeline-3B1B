@@ -76,7 +76,6 @@ DID_MAX_ATTEMPTS = 4
 OMNI_VIDEO_TOKENS_PER_SECOND = 5792
 OMNI_USD_PER_MILLION_TOKENS = 12.00
 OMNI_USD_PER_SECOND = OMNI_VIDEO_TOKENS_PER_SECOND * OMNI_USD_PER_MILLION_TOKENS / 1_000_000
-OMNI_RETAKE_ALLOWANCE = 1.5  # the engine may regenerate one take
 
 # Model-written bridges (planned lessons) are kept only within these bounds.
 BRIDGES_PROMPT_VERSION = "bridges-3-lecture-intros"
@@ -790,6 +789,8 @@ class PresenterRequest:
     text: str
     audio_path: Optional[Path]
     duration_seconds: float
+    # Seconds of Omni retakes this bridge may buy (None: one retake per clip).
+    retake_seconds: Optional[float] = None
 
 
 @dataclass
@@ -1135,11 +1136,12 @@ class GeminiPresenter:
         return self._engine
 
     def estimated_cost_usd(self, request: PresenterRequest) -> float:
-        return omni_cost_usd(request.text)
+        return omni_cost_usd(request.text, request.retake_seconds)
 
     def render(self, request: PresenterRequest, output_path: Path) -> PresenterClip:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         raw = output_path.with_name(f"{output_path.stem}.omni{output_path.suffix}")
+        engine: Any = None
         try:
             engine = self.engine
             # The engine keeps its lecturer's reference frame beside the clips;
@@ -1148,6 +1150,8 @@ class GeminiPresenter:
             if getattr(engine, "reference_image", None) is None and reference.is_file():
                 engine.reference_image = reference
             taken = len(getattr(engine, "clips", []))
+            # Held to the retakes this bridge's reservation paid for.
+            engine.retake_seconds_left = request.retake_seconds
             spoken, seconds = engine.speak(request.text, str(raw))
             takes = list(getattr(engine, "clips", []))[taken:]
             with tempfile.TemporaryDirectory() as tmp:
@@ -1157,6 +1161,9 @@ class GeminiPresenter:
             raise PresenterRenderError(self._redact(exc), code=exc.code) from None
         except Exception as exc:
             raise PresenterRenderError(self._redact(f"{type(exc).__name__}: {exc}")) from None
+        finally:
+            if engine is not None:
+                engine.retake_seconds_left = None
         return PresenterClip(
             path=output_path,
             duration_seconds=_media_seconds(output_path) or _positive(seconds) or MIN_CLIP_SECONDS,
@@ -1189,13 +1196,29 @@ def omni_clip_seconds(text: str) -> int:
     return sum(omni.clip_seconds(chunk) for chunk in omni.split_for_clips(text))
 
 
-def omni_cost_usd(text: str) -> float:
-    """Reservation for one Gemini bridge, with an allowance for one retake."""
-    seconds = omni_clip_seconds(text)
-    return (
-        seconds * OMNI_VIDEO_TOKENS_PER_SECOND * OMNI_USD_PER_MILLION_TOKENS / 1_000_000
-        * OMNI_RETAKE_ALLOWANCE
-    )
+def _retake_seconds_per_clip(text: str) -> list[int]:
+    """Seconds one retake of each clip of ``text`` requests (a cut-off take gets more time)."""
+    omni = _omni()
+    return [
+        min(omni.MAX_CLIP_SECONDS, omni.clip_seconds(chunk) + omni.CUT_OFF_RETRY_EXTRA_SECONDS)
+        for chunk in omni.split_for_clips(text)
+    ]
+
+
+def omni_retake_seconds(text: str) -> float:
+    """The most retake video the engine requests for ``text`` unbudgeted: one per clip."""
+    return float(sum(_retake_seconds_per_clip(text)))
+
+
+def omni_cost_usd(text: str, retake_seconds: Optional[float] = None) -> float:
+    """Reservation for one Gemini bridge: its clips plus the retakes it may buy.
+
+    Omni bills the requested length of every take. With ``retake_seconds``
+    the engine is held to that much retake video, so this is a ceiling;
+    without it, one retake of every clip is allowed for.
+    """
+    retakes = omni_retake_seconds(text) if retake_seconds is None else max(0.0, retake_seconds)
+    return (omni_clip_seconds(text) + retakes) * OMNI_USD_PER_SECOND
 
 
 def presenter_usd_per_second(provider_name: str) -> float:
@@ -1227,23 +1250,41 @@ def _request_for(bridge: BridgeProposal) -> PresenterRequest:
 
 
 def expected_cost_usd(bridge: BridgeProposal, provider: PresenterProvider) -> float:
-    """What one bridge is expected to cost (the reservation without its retake allowance)."""
-    reserved = float(provider.estimated_cost_usd(_request_for(bridge)))
-    return reserved / OMNI_RETAKE_ALLOWANCE if provider.name == "gemini" else reserved
+    """What one bridge costs in a single take of each clip (no retakes)."""
+    if provider.name == "gemini":
+        return omni_clip_seconds(bridge.text) * OMNI_USD_PER_SECOND
+    return float(provider.estimated_cost_usd(_request_for(bridge)))
 
 
 def presenter_hold_usd(bridges: Sequence[BridgeProposal], provider: PresenterProvider) -> float:
     """Dollars to keep back so every bridge in ``bridges`` can still be rendered.
 
-    The expected cost of each, plus the largest gap between one call's
-    reservation and its expected cost: calls run one at a time, so only one
-    retake allowance is ever reserved but unsettled.
+    A single take of each, plus one retake of the longest clip among them.
+    Retakes beyond that are paid only from money no later bridge needs
+    (``retake_seconds_within``): on the Continuum Mechanics lecture one
+    retake spent what the last planned intro needed, and it was dropped.
     """
     if not bridges:
         return 0.0
-    reserved = [float(provider.estimated_cost_usd(_request_for(bridge))) for bridge in bridges]
-    expected = [expected_cost_usd(bridge, provider) for bridge in bridges]
-    return sum(expected) + max(r - e for r, e in zip(reserved, expected))
+    retake = 0.0
+    if provider.name == "gemini":
+        retake = max(max(_retake_seconds_per_clip(bridge.text)) for bridge in bridges) * OMNI_USD_PER_SECOND
+    return sum(expected_cost_usd(bridge, provider) for bridge in bridges) + retake
+
+
+def retake_seconds_within(
+    spare_usd: float, bridge: BridgeProposal, provider: PresenterProvider,
+) -> Optional[float]:
+    """Seconds of retakes ``bridge`` may buy, or None for a provider without retakes.
+
+    ``spare_usd`` is what the run can still spend once every later planned
+    bridge's single take is covered; whatever this bridge's own takes leave
+    of it may go to retakes, up to one per clip.
+    """
+    if provider.name != "gemini":
+        return None
+    affordable = (spare_usd - expected_cost_usd(bridge, provider)) / OMNI_USD_PER_SECOND
+    return max(0.0, min(omni_retake_seconds(bridge.text), affordable))
 
 
 def _omni() -> Any:

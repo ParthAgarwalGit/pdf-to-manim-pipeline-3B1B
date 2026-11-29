@@ -100,11 +100,33 @@ def test_speech_running_to_the_last_frame_is_cut_off(tmp_path):
 @needs_ffmpeg
 def test_a_noisy_quiet_tail_still_counts_as_quiet(tmp_path):
     noisy = _speech_wav(tmp_path / "noisy.wav", 2.0, 0.5, noise=0.03)
-    # A fixed -35 dB threshold hears the noise floor as speech to the end...
-    assert speech_bounds(noisy)[1] == pytest.approx(2.5, abs=0.05)
-    # ...the check measured against the clip's own floor does not.
+    # Measured against the clip's own floor, the noise is not speech: the
+    # trim ends with the speech and the take is not called cut off.
+    assert speech_bounds(noisy)[1] == pytest.approx(2.0, abs=0.05)
     assert not speech_cut_off(noisy)
     assert speech_cut_off(_speech_wav(tmp_path / "noisy_cut.wav", 2.0, 0.0, noise=0.03))
+
+
+@needs_ffmpeg
+def test_a_faint_click_at_the_end_does_not_hide_the_quiet_before_it(tmp_path):
+    # Seen on a Continuum Mechanics bridge: 3.2 s of quiet, then a faint click
+    # in the last frames, and the -35 dB detector kept all of it.
+    rate = 16000
+    t = np.arange(int(rate * 2.0)) / rate
+    speech = 0.3 * np.sin(2 * np.pi * 220 * t) * (0.6 + 0.4 * np.sin(2 * np.pi * 3 * t))
+    # Sharp ticks: peaks over -35 dBFS (so silencedetect hears sound), little energy.
+    click = np.zeros(int(rate * 0.2))
+    click[::320] = 0.04
+    signal = np.concatenate([speech, np.zeros(int(rate * 3.2)), click])
+    path = tmp_path / "click.wav"
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        handle.writeframes((signal * 32767).astype(np.int16).tobytes())
+    start, end, duration = speech_bounds(path)
+    assert start == pytest.approx(0.0, abs=0.05) and end == pytest.approx(2.0, abs=0.05)
+    assert duration == pytest.approx(5.4, abs=0.05)
 
 
 @needs_ffmpeg
@@ -124,6 +146,25 @@ def test_a_cut_off_take_is_redone_with_more_time(tmp_path, takes):
     assert fake.durations == [f"{first}s", f"{first + CUT_OFF_RETRY_EXTRA_SECONDS}s"]
     assert [take["cut_off"] for take in presenter.clips] == [True, False]
     assert not speech_cut_off(Path(path)) and seconds == pytest.approx(2.0, abs=0.2)
+
+
+@needs_ffmpeg
+def test_a_retake_needs_the_seconds_it_was_given(tmp_path, takes):
+    first = clip_seconds(LINE)
+    retake = first + CUT_OFF_RETRY_EXTRA_SECONDS
+    # Paid for: the retake is made and its seconds are used up.
+    fake = SequenceOmni([takes.cut, takes.whole])
+    presenter = GeminiOmniPresenter(client=fake, use_default_transcriber=False)
+    presenter.retake_seconds_left = float(retake)
+    presenter.speak(LINE, str(tmp_path / "paid.mp4"))
+    assert len(fake.durations) == 2 and presenter.retake_seconds_left == 0.0
+    # Not paid for: no second request, and a cut-off first take is still refused.
+    fake = SequenceOmni([takes.cut, takes.whole])
+    presenter = GeminiOmniPresenter(client=fake, use_default_transcriber=False)
+    presenter.retake_seconds_left = float(retake - 1)
+    with pytest.raises(PresenterClipCutOff):
+        presenter.speak(LINE, str(tmp_path / "unpaid.mp4"))
+    assert fake.durations == [f"{first}s"]
 
 
 @needs_ffmpeg
