@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import keyword
 import re
@@ -21,7 +22,12 @@ REDESIGN_TASK_SUFFIX = "-redesign"
 CODE_OUTPUT_TOKENS = 16000
 # Findings shown to the repair model, most serious first.
 REPAIR_FINDINGS_SHOWN = 12
+# Marks a redesign's avoid_defects entry as a render failure, not a layout defect.
+RENDER_FAILURE_PREFIX = "Did not render: "
+
 REPAIR_PRIORITY = (
+    # A scene that does not render has nothing else worth fixing yet.
+    "SYNTAX_ERROR", "MANIM_RENDER_FAILED", "RENDER_TIMEOUT",
     # Seen in the rendered video and confirmed: what a viewer would notice first.
     "VISUAL_TEXT_OVERLAP", "VISUAL_CUT_OFF", "VISUAL_SPLIT_COLOR", "FORMULA_SPLIT_COLOR",
     "TEXT_FRAME_COLLISION", "OFFSCREEN_OBJECT", "TEXT_TEXT_OVERLAP", "TEXT_GEOMETRY_OVERLAP",
@@ -303,7 +309,16 @@ to fill narration time; use a calm hold or a focused highlight when no new const
         payload["notation_rules"] = notation_rules
     if visual_world:
         payload["visual_world"] = visual_world
-    if avoid_defects:
+    if avoid_defects and any(item.startswith(RENDER_FAILURE_PREFIX) for item in avoid_defects):
+        # A redesign after repairs could not make the scene render at all.
+        payload["regeneration_instruction"] = (
+            "An earlier design of this scene never rendered, even after repair; avoid_defects "
+            "says why. Create a fresh, simpler composition that runs quickly and reliably: "
+            "build plots, formulas and text once and change them only by moving, recoloring "
+            "or transforming them, and keep any updater to cheap moves."
+        )
+        payload["avoid_defects"] = avoid_defects
+    elif avoid_defects:
         # A redesign after repairs could not clear what a viewer would see.
         payload["regeneration_instruction"] = (
             "An earlier design of this scene still showed the layout defects in "
@@ -370,10 +385,49 @@ def _target_duration(scene: NarratedScene) -> float:
 
 
 def clean_code(value: str) -> str:
+    """The Python in a model reply: its fenced block, without prose around it."""
     text = value.strip()
-    text = re.sub(r"^```(?:python)?\s*", "", text, flags=re.IGNORECASE)
-    text = re.sub(r"\s*```$", "", text)
-    return text.strip() + "\n"
+    fenced = re.search(r"```(?:python|py)?[ \t]*\n(.*?)```", text, flags=re.IGNORECASE | re.DOTALL)
+    if fenced and "def construct" in fenced.group(1):
+        text = fenced.group(1)
+    else:
+        text = re.sub(r"^```(?:python|py)?\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s*```$", "", text)
+    return _without_trailing_prose(text.strip()) + "\n"
+
+
+def _without_trailing_prose(text: str) -> str:
+    """``text`` with any prose written after the code removed.
+
+    A model sometimes reviews its own scene after the code ("Looking closely
+    at the animation flow: ..."), and the whole reply then failed to parse:
+    a Hydrograph scene fell back to a static page for it. The cut is made
+    only where everything after it starts at the left margin and is not
+    Python, and what is kept parses and still holds the scene, so a real
+    syntax error inside the scene is never hidden by shortening the code.
+    """
+    try:
+        ast.parse(text)
+        return text
+    except SyntaxError:
+        pass
+    lines = text.splitlines()
+    for end in range(len(lines) - 1, 0, -1):
+        first = lines[end]
+        if not first.strip() or first[0].isspace():
+            continue
+        head = "\n".join(lines[:end]).rstrip()
+        if "class " not in head or "def construct" not in head:
+            break  # every later cut would drop part of the scene
+        try:
+            ast.parse(head)
+        except SyntaxError:
+            continue
+        try:
+            ast.parse("\n".join(lines[end:]))
+        except SyntaxError:
+            return head
+    return text
 
 
 def class_name_for(scene_id: str) -> str:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -35,6 +36,17 @@ from .static_verifier import V2StaticVerifier
 VERIFIER_VERSION = "v2-verifier-11-split-color-at-rest"
 
 
+# Exit codes of a render stopped from outside (Ctrl+C, a closed console, a
+# killed parent): Windows STATUS_CONTROL_C_EXIT (unsigned and signed), and
+# SIGINT, SIGTERM and SIGHUP as Python and the shell report them.
+INTERRUPTED_EXIT_CODES = frozenset({3221225786, -1073741510, -2, -15, -1, 130, 143, 129})
+
+
+class RenderInterrupted(RuntimeError):
+    """The render was stopped from outside. It is not a result: raising keeps
+    the task from being checkpointed, so a resume renders the scene again."""
+
+
 @dataclass
 class RenderOutcome:
     safe: bool = False
@@ -55,9 +67,11 @@ class TrackedManimRenderer:
         self.sandbox = sandbox or RenderSandboxConfig()
         self._lock = threading.RLock()
         self._processes: set[ManimProcess] = set()
+        self._stopping = False
 
     def terminate_all(self) -> None:
         with self._lock:
+            self._stopping = True  # renders killed from here are interruptions
             handles = list(self._processes)
         for handle in handles:
             handle.kill()  # whole process tree, plus the container in docker mode
@@ -151,7 +165,7 @@ class TrackedManimRenderer:
                 # communicate() already killed the process tree (and container).
                 stdout_path.write_text(_decode(exc.stdout), encoding="utf-8")
                 stderr_path.write_text(_decode(exc.stderr), encoding="utf-8")
-                outcome.error = f"Manim render timed out after {timeout_seconds}s."
+                outcome.error = f"Manim render timed out after {timeout_seconds}s.{_slowest_animation(exc.stderr)}"
                 outcome.findings.append(VerificationFinding(
                     code="RENDER_TIMEOUT", severity="error", message=outcome.error,
                 ))
@@ -170,6 +184,11 @@ class TrackedManimRenderer:
                 # Keep the trace as evidence on failure and timeout too.
                 _copy_if_present(staged_trace, trace_path)
 
+            if handle.returncode in INTERRUPTED_EXIT_CODES or (handle.returncode != 0 and self._stopping):
+                raise RenderInterrupted(
+                    f"Manim was stopped from outside (exit code {handle.returncode}); "
+                    "the scene renders again on resume."
+                )
             if handle.returncode != 0:
                 detail = (stderr or stdout or "No renderer output")[-2000:]
                 outcome.error = (
@@ -335,6 +354,29 @@ def _copy_if_present(source: Path, target: Path) -> None:
             shutil.copyfile(source, target)
     except OSError:
         pass
+
+
+_PROGRESS = re.compile(r"\s*(Animation \d+: .*?):\s+\d+%.*?([\d.]+)(s/it|it/s)\]")
+
+
+def _slowest_animation(stderr) -> str:
+    """The slowest animation in Manim's progress bars, as a sentence ("" if none).
+
+    A timed-out render otherwise gave its repair nothing to go on: a
+    Hydrograph scene spent 1.1 s on each frame of one ValueTracker animation.
+    """
+    slowest_seconds, slowest = 0.0, ""
+    for line in _decode(stderr).replace("\r", "\n").splitlines():
+        match = _PROGRESS.match(line)
+        if not match:
+            continue
+        rate = float(match.group(2))
+        seconds = rate if match.group(3) == "s/it" else (1.0 / rate if rate else 0.0)
+        if seconds > slowest_seconds:
+            slowest_seconds, slowest = seconds, match.group(1)
+    if not slowest:
+        return ""
+    return f" Slowest: {slowest} at {slowest_seconds:.2f} s per frame."
 
 
 def _decode(value) -> str:

@@ -333,6 +333,40 @@ class TestTraceEvidence:
         copied = tmp_path / "attempt" / "trace.jsonl"
         assert copied.read_text(encoding="utf-8") == '{"event": "play"}\n'
 
+    @pytest.mark.parametrize("returncode", [3221225786, -1073741510, 130, -2, -15])
+    def test_a_render_stopped_from_outside_is_not_a_result(self, tmp_path, sandbox, returncode):
+        # A Hydrograph scene's full render was killed with its console
+        # (0xC000013A); saved as "render failed", resume never retried it and
+        # the scene became a static page.
+        sandbox.spawner.returncode = returncode
+        with pytest.raises(rendering.RenderInterrupted):
+            _render(tmp_path)
+
+    def test_a_render_killed_by_terminate_all_is_not_a_result(self, tmp_path, sandbox):
+        renderer = TrackedManimRenderer()
+        renderer.terminate_all()  # the run is stopping
+        sandbox.spawner.returncode = 1
+        with pytest.raises(rendering.RenderInterrupted):
+            _render(tmp_path, renderer)
+
+    def test_a_timeout_names_the_slowest_animation(self, tmp_path, sandbox, monkeypatch):
+        progress = (
+            "Animation 3: Create(Axes), etc.:  50%|#####     | 36/72 [00:02<00:02, 18.05it/s]\r"
+            "Animation 14: _MethodAnimation(ValueTracker), etc.:  26%|##6 | 19/72 [00:19<00:58,  1.11s/it]\r"
+            "Animation 14: _MethodAnimation(ValueTracker), etc.:  28%|##8 | 20/72 [00:21<00:57,  2.17s/it]"
+        )
+
+        def hang(self, timeout=None):
+            raise subprocess.TimeoutExpired(self.args, timeout, output="", stderr=progress)
+
+        monkeypatch.setattr(FakeProcess, "communicate", hang)
+        outcome = _render(tmp_path)
+        (finding,) = outcome.findings
+        assert finding.code == "RENDER_TIMEOUT"
+        assert finding.message.endswith(
+            "Slowest: Animation 14: _MethodAnimation(ValueTracker), etc. at 2.17 s per frame."
+        )
+
     def test_successful_render_reports_the_durable_trace_and_video(
         self, tmp_path, sandbox, monkeypatch,
     ):
@@ -457,9 +491,14 @@ class TestTimeout:
 
 def _render_in_background(tmp_path, renderer, sandbox):
     result = {}
-    thread = threading.Thread(
-        target=lambda: result.update(outcome=_render(tmp_path, renderer)), daemon=True,
-    )
+
+    def target():
+        try:
+            result["outcome"] = _render(tmp_path, renderer)
+        except Exception as exc:  # an interrupted render raises
+            result["error"] = exc
+
+    thread = threading.Thread(target=target, daemon=True)
     thread.start()
     deadline = time.monotonic() + 10
     while not sandbox.spawner.calls and time.monotonic() < deadline:
@@ -484,7 +523,8 @@ class TestTerminateAll:
         assert not thread.is_alive()
         assert sandbox.killed == sandbox.spawner.calls
         assert renderer._processes == set()
-        assert "MANIM_RENDER_FAILED" in _codes(result["outcome"])
+        # Not a result to checkpoint: a resume renders the scene again.
+        assert isinstance(result.get("error"), rendering.RenderInterrupted)
 
     def test_terminate_all_also_removes_the_container(self, tmp_path, sandbox):
         sandbox.spawner.mode = "block"
