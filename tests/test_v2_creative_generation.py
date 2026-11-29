@@ -399,3 +399,29 @@ def test_trace_with_a_split_color_formula_is_an_error_finding(tmp_path):
     (finding,) = [item for item in findings if item.code == "FORMULA_SPLIT_COLOR"]
     assert finding.severity == "error" and '"= 52"' in finding.message
     assert finding.artifact_ids == ["visual"] and finding.timestamp == 3.0
+
+
+def test_a_formula_mid_colour_change_is_not_a_split_colour(tmp_path):
+    # Seen on a real lecture: labels made with one color= were reported at
+    # 25/50/75 percent samples while a colour change swept across them.
+    from src.pipeline_v2.diagnostics import analyze_trace
+
+    def record(event, time):
+        return {
+            "checkpoint": 0, "event": event, "time": time, "beat_id": "beat_1",
+            "objects": [{
+                "artifact_id": "visual", "object_id": "visual", "trace_path": "0",
+                "category": "primary_visual", "class_name": "MathTex",
+                "bounds": {"left": -1, "right": 1, "bottom": -0.5, "top": 0.5, "width": 2, "height": 1},
+                "split_color_parts": [r"t\text{ (h)}"],
+            }],
+        }
+
+    trace = tmp_path / "trace.jsonl"
+    trace.write_text(json.dumps(record("play_sample", 1.0)) + "\n", encoding="utf-8")
+    findings = analyze_trace(_contract(), _scene(), trace, 5.0, enforce_contract=False)
+    assert not [item for item in findings if item.code == "FORMULA_SPLIT_COLOR"]
+
+    trace.write_text(json.dumps(record("play", 2.0)) + "\n", encoding="utf-8")
+    findings = analyze_trace(_contract(), _scene(), trace, 5.0, enforce_contract=False)
+    assert [item.code for item in findings if item.code == "FORMULA_SPLIT_COLOR"] == ["FORMULA_SPLIT_COLOR"]
