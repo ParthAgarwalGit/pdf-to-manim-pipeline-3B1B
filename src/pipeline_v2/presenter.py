@@ -7,15 +7,18 @@ replaces a Manim scene. The flow the pipeline wires together is::
         -> render_bridge (budgeted, title-card fallback) -> interleave_segments
 
 Nothing is narrated or rendered before approval. The default provider is a
-plain title card: no likeness, no vendor, no network. The D-ID avatar is
-used only after the professor's signed consent and the vendor's identity
-verification have been checked, and before any vendor object exists.
+plain title card: no likeness, no vendor, no network. The Gemini presenter
+is a fictional lecturer described in words who speaks in the narration's
+voice. The D-ID avatar is used only after the professor's signed consent and
+the vendor's identity verification have been checked, and before any vendor
+object exists.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import tempfile
 import time
@@ -26,11 +29,17 @@ from typing import Any, Callable, Literal, Mapping, Optional, Protocol, Sequence
 from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel, Field
 
+from src.prompts.narrative import bridge_prompt, bridge_slot_line, spoken_plain
 from src.schemas.professor_profile import ConsentError, ProfessorProfile, require_consent
 from src.utils import media_probe
 from src.utils.ffmpeg_finder import get_ffmpeg
+from src.utils.narration_flow import overlaps
 
-from .media import NARRATION_FILTER
+from .media import NARRATION_FILTER, speech_level_filter
+from .model_config import TEXT_MODEL
+from .prompt_text import DEFAULT_VOICE
+from .providers import MissingProviderKey, clean_json_text
+from .state import BudgetExceeded
 from .models import (
     LessonPlan,
     LessonScene,
@@ -63,6 +72,37 @@ DID_POLL_INTERVAL_SECONDS = 5.0
 DID_MAX_POLLS = 120
 DID_MAX_ATTEMPTS = 4
 
+# Gemini Omni bills video output tokens: 5792 per second at $12 per million.
+OMNI_VIDEO_TOKENS_PER_SECOND = 5792
+OMNI_USD_PER_MILLION_TOKENS = 12.00
+OMNI_USD_PER_SECOND = OMNI_VIDEO_TOKENS_PER_SECOND * OMNI_USD_PER_MILLION_TOKENS / 1_000_000
+# The Gemini lecturer's pace with its pauses, for planning the presenter cap.
+# Measured on 13 lecture bridges (Nov 2026): 2.25-3.0 words a second, 2.6 on
+# average. Planning at 2.9 ran 13% short, so the last planned chapter intro
+# no longer fit the cap; 2.5 errs long.
+PLANNED_PRESENTER_WORDS_PER_SECOND = 2.5
+
+# Model-written bridges (planned lessons) are kept only within these bounds.
+BRIDGES_PROMPT_VERSION = "bridges-3-lecture-intros"
+# Bumped when a clip's processing changes, so its branded clip is made again
+# (from the clip cache, unpaid). level-2: measured gain under a peak limiter.
+GEMINI_CLIP_CHECK = "cut-off-check-1-level-2"
+WRITTEN_BRIDGE_MIN_WORDS = 6
+WRITTEN_BRIDGE_MAX_WORDS = 45
+WRITTEN_BRIDGE_MAX_OVERLAP = 0.3
+# An intro names the earlier result it builds on, so it may share more
+# wording with the scene before it (never with the scene after it).
+WRITTEN_INTRO_MAX_OVERLAP_BEFORE = 0.45
+
+# In-depth lectures: the presenter introduces each new chapter and each hard
+# step (a derivation or a connection that does not continue one).
+HARD_ROLES = frozenset({"derive", "connect"})
+# When the presenter cap cannot fit every bridge, lower ranks render first.
+PRIORITY_OPENING, PRIORITY_CHAPTER, PRIORITY_HARD, PRIORITY_OTHER, PRIORITY_RECAP = range(5)
+# The presenter may keep back at most this share of the run budget, so the
+# visual check of the scenes always keeps the rest.
+PRESENTER_MAX_BUDGET_SHARE = 0.5
+
 _ENCODE_ARGS = [
     "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
     "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart",
@@ -74,7 +114,9 @@ _FONT_NAMES = ("DejaVuSans.ttf", "arial.ttf", "Arial.ttf", "segoeui.ttf", "Helve
 
 class BridgeProposal(BaseModel):
     bridge_id: str
-    kind: Literal["opening", "transition", "why", "recap"]
+    # "intro": an in-depth lecture's on-camera introduction to a new chapter
+    # or a hard step: how it connects to earlier parts and what it is for.
+    kind: Literal["opening", "transition", "intro", "why", "recap"]
     # The Manim scene this bridge precedes; None = after the last scene.
     before_scene_id: Optional[str] = None
     text: str = Field(min_length=1)
@@ -87,11 +129,18 @@ def propose_bridges(
     narration: NarrationPlan,
     *,
     words_per_minute: Optional[int] = None,
+    planned: bool = False,
 ) -> list[BridgeProposal]:
     """Deterministic bridge proposals: about one per 90 s, at most 20 % of runtime.
 
     Every proposal is unapproved. The text only names the lesson title, the
     neighbouring scene titles and the lesson objectives; it adds no content.
+
+    ``planned`` (the lesson has a central question): the script already ends
+    on its payoff, so there is no recap slot, and the opening says the
+    lesson's hook verbatim when it has one. A planned in-depth lecture (its
+    scenes have chapters) gets no slots by the clock: an intro goes before
+    each new chapter and each hard step instead (``lecture_slots``).
     """
     narrated = {scene.scene_id: scene for scene in narration.scenes}
     scenes = [
@@ -102,29 +151,35 @@ def propose_bridges(
     total = sum(durations)
     if not scenes or total <= 0:
         return []
-    budget = max(1, int(min(
-        total / BRIDGE_EVERY_SECONDS + 1,
-        total * MAX_RUNTIME_SHARE / TYPICAL_BRIDGE_SECONDS,
-    )))
 
     slots: list[tuple[str, Optional[int]]] = []
-    elapsed = BRIDGE_EVERY_SECONDS  # the opening is always allowed
-    for index, seconds in enumerate(durations):
-        if len(slots) >= budget:
-            break
-        if elapsed >= BRIDGE_EVERY_SECONDS:
-            slots.append(("opening" if index == 0 else "transition", index))
-            elapsed = 0.0
-        elapsed += seconds
+    if planned and any(scene.chapter.strip() for scene, _ in scenes):
+        slots = list(lecture_slots([scene for scene, _ in scenes]))
     else:
-        if len(slots) < budget and elapsed >= BRIDGE_EVERY_SECONDS:
-            slots.append(("recap", None))
+        budget = max(1, int(min(
+            total / BRIDGE_EVERY_SECONDS + 1,
+            total * MAX_RUNTIME_SHARE / TYPICAL_BRIDGE_SECONDS,
+        )))
+        elapsed = BRIDGE_EVERY_SECONDS  # the opening is always allowed
+        for index, seconds in enumerate(durations):
+            if len(slots) >= budget:
+                break
+            if elapsed >= BRIDGE_EVERY_SECONDS:
+                slots.append(("opening" if index == 0 else "transition", index))
+                elapsed = 0.0
+            elapsed += seconds
+        else:
+            if not planned and len(slots) < budget and elapsed >= BRIDGE_EVERY_SECONDS:
+                slots.append(("recap", None))
 
+    hook = lesson.hook if planned and (lesson.hook or "").strip() else ""
     proposals: list[BridgeProposal] = []
     for number, (kind, index) in enumerate(slots, start=1):
         if kind == "opening":
-            text = _opening_text(lesson, scenes[0][0])
-        elif kind == "transition":
+            text = hook or _opening_text(lesson, scenes[0][0])
+        elif kind in ("transition", "intro"):
+            # An intro's template is only a placeholder: a planned lecture's
+            # bridges are written by the model, and a slot it cannot fill is dropped.
             text = _transition_text(scenes[index - 1][0], scenes[index][0])
         else:
             text = _recap_text(lesson)
@@ -138,6 +193,159 @@ def propose_bridges(
             estimated_seconds=round(len(text.split()) * 60.0 / rate, 3),
         ))
     return proposals
+
+
+def lecture_slots(scenes: Sequence[LessonScene]) -> list[tuple[str, int]]:
+    """(kind, scene index) bridge slots of an in-depth lecture.
+
+    The opening, then an intro before every scene that starts a new chapter
+    (a new idea) or starts a hard step: a derive or connect scene that does
+    not continue another one, so a derivation split over several scenes is
+    introduced once and never interrupted.
+    """
+    slots = [("opening", 0)] if scenes else []
+    for index in range(1, len(scenes)):
+        if _starts_chapter(scenes, index) or _starts_hard_step(scenes, index):
+            slots.append(("intro", index))
+    return slots
+
+
+def _starts_chapter(scenes: Sequence[LessonScene], index: int) -> bool:
+    chapter = scenes[index].chapter.strip()
+    return bool(chapter) and chapter != scenes[index - 1].chapter.strip()
+
+
+def _starts_hard_step(scenes: Sequence[LessonScene], index: int) -> bool:
+    return scenes[index].role in HARD_ROLES and scenes[index - 1].role not in HARD_ROLES
+
+
+# The fixed wording of the deterministic templates below. A planned lesson's
+# bridges are written by the model; a template in one (kept from an older
+# bridges.json, or by a keyless write) reads scene titles aloud and is never
+# rendered there.
+TEMPLATE_MARKERS = (
+    "Today I want to walk you through",
+    "Keep that picture in mind as we move on.",
+    "That brings us to the end of this lesson. To recap,",
+)
+
+
+def is_template_text(text: str) -> bool:
+    """True when ``text`` is one of the deterministic bridge templates."""
+    flat = " ".join((text or "").split())
+    return any(marker in flat for marker in TEMPLATE_MARKERS)
+
+
+def presenter_problems(
+    records: Sequence[Mapping[str, Any]], planned: Sequence[str], provider_name: str,
+) -> list[str]:
+    """What kept the planned bridges off camera, as sentences for the run summary.
+
+    A bridge the plan chose must end up on camera. One skipped for money
+    (the budget hold should prevent that), one that failed, one pushed past
+    the cap by earlier clips that ran long, and an opening shown as a title
+    card by a real presenter each cost the video an introduction it was
+    planned to have; so does template text that was refused. Bridges the
+    plan itself left out, or whose scene has no video, are not problems here.
+    """
+    chosen = set(planned)
+    problems: list[str] = []
+    for record in records:
+        bridge_id = str(record.get("bridge_id"))
+        status, reason = record.get("status"), record.get("reason")
+        where = (
+            f"before {record['before_scene_id']}" if record.get("before_scene_id") else "at the end"
+        )
+        label = f"{bridge_id} ({record.get('kind')} {where})"
+        if status == "skipped" and reason == "template":
+            problems.append(f"{label} is template text that reads scene titles aloud; not rendered.")
+        elif bridge_id not in chosen:
+            continue
+        elif status == "title card" and provider_name != "title-card":
+            problems.append(
+                f"{label} was shown as a title card instead of the presenter"
+                + (f" ({reason})." if reason else ".")
+            )
+        elif status == "failed":
+            problems.append(f"{label} could not be rendered: {reason}")
+        elif status == "skipped" and reason == "budget":
+            problems.append(f"{label} was planned but the run budget ran out before it.")
+        elif status == "skipped" and reason == "presenter_seconds":
+            problems.append(
+                f"{label} was planned but earlier clips ran long and it no longer fit the cap."
+            )
+    return problems
+
+
+def bridge_priority(bridge: BridgeProposal, lesson: LessonPlan) -> int:
+    """Rank of a bridge when the presenter cap cannot fit them all (lower first).
+
+    The opening, then the intros of new chapters (a new idea needs its
+    framing most), then the intros of hard steps, then everything else.
+    """
+    if bridge.kind == "opening":
+        return PRIORITY_OPENING
+    if bridge.kind == "recap" or bridge.before_scene_id is None:
+        return PRIORITY_RECAP
+    order = [scene.scene_id for scene in lesson.scenes]
+    if bridge.before_scene_id in order:
+        index = order.index(bridge.before_scene_id)
+        if index > 0 and _starts_chapter(lesson.scenes, index):
+            return PRIORITY_CHAPTER
+        if lesson.scenes[index].role in HARD_ROLES:
+            return PRIORITY_HARD
+    return PRIORITY_OTHER
+
+
+@dataclass
+class BridgeSelection:
+    """The bridges chosen to render (in video order) and why each other one was not."""
+
+    chosen: list[str]
+    # bridge id -> "presenter_seconds" (the seconds cap) or "budget" (the dollar share)
+    left_out: dict[str, str]
+
+
+def select_bridges(
+    bridges: Sequence[BridgeProposal],
+    lesson: LessonPlan,
+    *,
+    seconds_of: Callable[[BridgeProposal], float],
+    max_seconds: float,
+    cost_of: Callable[[BridgeProposal], float] = lambda bridge: 0.0,
+    max_usd: Optional[float] = None,
+) -> BridgeSelection:
+    """The approved bridges to render, chosen by importance within both caps.
+
+    Bridges are taken in ``bridge_priority`` order (then their place in the
+    video); one that would pass the seconds cap or the dollar cap is left out
+    and the next one is tried. The first-come rule this replaces spent the
+    whole cap on the first few scenes and left the hardest, later chapters
+    with no introduction at all.
+    """
+    ranked = sorted(
+        enumerate(bridges), key=lambda item: (bridge_priority(item[1], lesson), item[0]),
+    )
+    chosen: set[str] = set()
+    left_out: dict[str, str] = {}
+    seconds = usd = 0.0
+    for _, bridge in ranked:
+        if not bridge.approved:
+            continue
+        more_seconds, more_usd = max(0.0, seconds_of(bridge)), max(0.0, cost_of(bridge))
+        if seconds + more_seconds > max_seconds + 1e-9:
+            left_out[bridge.bridge_id] = "presenter_seconds"
+            continue
+        if max_usd is not None and usd + more_usd > max_usd + 1e-9:
+            left_out[bridge.bridge_id] = "budget"
+            continue
+        chosen.add(bridge.bridge_id)
+        seconds += more_seconds
+        usd += more_usd
+    return BridgeSelection(
+        chosen=[bridge.bridge_id for bridge in bridges if bridge.bridge_id in chosen],
+        left_out=left_out,
+    )
 
 
 def bridge_scene(
@@ -246,6 +454,220 @@ def _recap_text(lesson: LessonPlan) -> str:
     )
 
 
+async def write_bridges(
+    router: Any,
+    proposals: Sequence[BridgeProposal],
+    lesson: LessonPlan,
+    narration: NarrationPlan,
+) -> list[BridgeProposal]:
+    """Bridge text written from the lesson spine, for a planned lesson.
+
+    One model call covers every slot except an opening that already says the
+    hook. A written text is kept only when it has 6-45 words and does not
+    repeat the beat before or after it; the slots that fail get one more
+    call that says why. A slot still without a usable text is dropped, never
+    spoken from its template: a template reads scene titles aloud ("We have
+    just looked at ... Part 2"), and the narration carries the video without
+    it. When the call fails, only the bridges that need no writing (an
+    opening that says the hook) remain; a keyless offline run keeps the
+    templates.
+    """
+    narrated = {scene.scene_id: scene for scene in narration.scenes}
+    order = [scene.scene_id for scene in lesson.scenes if scene.scene_id in narrated]
+    hook = (lesson.hook or "").strip()
+    contexts: dict[int, tuple[str, str, str, str]] = {}
+    for slot, bridge in enumerate(proposals):
+        if bridge.kind == "opening" and hook and bridge.text.strip() == hook:
+            continue
+        contexts[slot] = _bridge_context(bridge, order, narrated, lesson)
+    if not contexts:
+        return list(proposals)
+    outline = (
+        _lecture_outline(lesson)
+        if any(proposals[slot].kind == "intro" for slot in contexts) else []
+    )
+
+    events = router.artifacts
+    written: dict[int, str] = {}
+    problems: dict[int, str] = {}
+    failure: Optional[Exception] = None
+    for _attempt in range(2):
+        todo = [slot for slot in contexts if slot not in written]
+        if not todo:
+            break
+        lines = [
+            bridge_slot_line(
+                slot, proposals[slot].kind, *contexts[slot], problem=problems.get(slot, ""),
+            )
+            for slot in todo
+        ]
+        try:
+            texts = await _request_bridges(router, lines, lesson, outline)
+        except BudgetExceeded:
+            raise
+        except MissingProviderKey as exc:
+            # An offline (keyless) run keeps its deterministic templates, like
+            # every other stage's keyless path.
+            events.event(
+                "bridges_written_by_template", stage="bridges", task_id="bridges",
+                message=f"Bridge text was not written by the model; kept the templates: {exc}",
+                reason=type(exc).__name__,
+            )
+            return list(proposals)
+        except Exception as exc:
+            failure = exc
+            break
+        for slot in todo:
+            text = texts.get(slot, "")
+            problem = _written_bridge_problem(proposals[slot], text, contexts[slot])
+            if problem:
+                problems[slot] = problem
+            else:
+                written[slot] = text
+
+    updated: list[BridgeProposal] = []
+    for slot, bridge in enumerate(proposals):
+        if slot not in contexts:
+            updated.append(bridge)
+        elif slot in written:
+            text = spoken_plain(written[slot])
+            rate = _bridge_neighbour(bridge, order, narrated).target_words_per_minute
+            updated.append(bridge.model_copy(update={
+                "text": text, "estimated_seconds": round(len(text.split()) * 60.0 / rate, 3),
+            }))
+    dropped = {proposals[slot].bridge_id: problems.get(slot, "not written") for slot in contexts
+               if slot not in written}
+    if written:
+        events.event(
+            "bridges_written", stage="bridges", task_id="bridges",
+            message=(
+                f"Wrote {len(written)} bridge(s) from the lesson spine; dropped {len(dropped)} "
+                "that failed the length and repetition checks."
+            ),
+            written=[proposals[slot].bridge_id for slot in sorted(written)], dropped=dropped,
+        )
+    else:
+        reason = f"{type(failure).__name__}: {failure}" if failure else "every text failed the checks"
+        events.event(
+            "bridges_not_written", stage="bridges", task_id="bridges",
+            message=f"No bridge text was written ({reason}); only bridges that need no writing remain.",
+            reason=type(failure).__name__ if failure else "rejected", dropped=dropped,
+        )
+    return updated
+
+
+async def _request_bridges(
+    router: Any, lines: list[str], lesson: LessonPlan, outline: list[str],
+) -> dict[int, str]:
+    """One model call for the listed slots: {slot: text}. Raises when unusable."""
+    response = await router.text(
+        stage="bridges", task_id="bridges", provider="google", model=TEXT_MODEL,
+        system="You write what a lecturer says on camera between the scenes of an explainer video.",
+        prompt=bridge_prompt(lines, lesson, outline), max_output_tokens=3000,
+    )
+    data = json.loads(clean_json_text(response.text))
+    items = data.get("bridges") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        raise ValueError("the response has no bridges list")
+    texts: dict[int, str] = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        try:
+            texts[int(item.get("slot"))] = " ".join(str(item.get("text") or "").split())
+        except (TypeError, ValueError):
+            continue
+    return texts
+
+
+def _written_bridge_problem(
+    bridge: BridgeProposal, text: str, context: tuple[str, str, str, str],
+) -> str:
+    """Why a written bridge cannot be used, as a sentence for the retry; "" when it can."""
+    before, after = context[0], context[1]
+    words = len(text.split())
+    if not words:
+        return "Nothing was written for this slot."
+    if words < WRITTEN_BRIDGE_MIN_WORDS:
+        return f"It has {words} words; write at least {WRITTEN_BRIDGE_MIN_WORDS}."
+    if words > WRITTEN_BRIDGE_MAX_WORDS:
+        return f"It has {words} words; the limit is {WRITTEN_BRIDGE_MAX_WORDS}."
+    before_limit = (
+        WRITTEN_INTRO_MAX_OVERLAP_BEFORE if bridge.kind == "intro" else WRITTEN_BRIDGE_MAX_OVERLAP
+    )
+    if overlaps(text, before) >= before_limit:
+        return "It repeats the words of the BEFORE text; say it in new words."
+    if overlaps(text, after) >= WRITTEN_BRIDGE_MAX_OVERLAP:
+        return "It repeats the AFTER text, which is spoken right after it; say something AFTER does not."
+    return ""
+
+
+def _bridge_context(
+    bridge: BridgeProposal,
+    order: Sequence[str],
+    narrated: Mapping[str, NarratedScene],
+    lesson: LessonPlan,
+) -> tuple[str, str, str, str]:
+    """(last beat before the bridge, first beat after it, the next scene's viewer
+    question, what the next part is: for an intro only)."""
+    if bridge.before_scene_id is None or bridge.before_scene_id not in order:
+        position = len(order)
+    else:
+        position = order.index(bridge.before_scene_id)
+    before = narrated[order[position - 1]].beats[-1].text if position > 0 else ""
+    if position >= len(order):
+        return before, "", "", ""
+    scene_id = order[position]
+    planned = {scene.scene_id: scene for scene in lesson.scenes}
+    question = planned[scene_id].viewer_question if scene_id in planned else ""
+    next_part = _next_part(bridge, lesson) if bridge.kind == "intro" else ""
+    return before, narrated[scene_id].beats[0].text, question, next_part
+
+
+_ROLE_WORDS = {
+    "motivate": "a scene that makes a problem felt",
+    "intuition": "a scene that shows why a result looks the way it does",
+    "derive": "a derivation",
+    "apply": "a worked example",
+    "connect": "a scene that ties a result to an earlier one or shows where it stops working",
+}
+
+
+def _next_part(bridge: BridgeProposal, lesson: LessonPlan) -> str:
+    """What an intro introduces, in words: a new chapter or a hard step, and its goal."""
+    order = [scene.scene_id for scene in lesson.scenes]
+    if bridge.before_scene_id not in order:
+        return ""
+    index = order.index(bridge.before_scene_id)
+    scene = lesson.scenes[index]
+    parts = []
+    if index > 0 and _starts_chapter(lesson.scenes, index):
+        parts.append(f'it starts the new chapter "{scene.chapter.strip()}"')
+    if scene.role in _ROLE_WORDS:
+        parts.append(f"it is {_ROLE_WORDS[scene.role]}")
+    if scene.learning_goal.strip():
+        parts.append(f"its goal: {' '.join(scene.learning_goal.split())}")
+    return "; ".join(parts)
+
+
+def _lecture_outline(lesson: LessonPlan) -> list[str]:
+    """Every scene in order with its chapter and goal, so an intro can name what came before."""
+    lines = []
+    for number, scene in enumerate(lesson.scenes, start=1):
+        chapter = f" [chapter: {scene.chapter.strip()}]" if scene.chapter.strip() else ""
+        lines.append(
+            f"{number}. {' '.join(scene.title.split())}{chapter}: {' '.join(scene.learning_goal.split())}"
+        )
+    return lines
+
+
+def _bridge_neighbour(
+    bridge: BridgeProposal, order: Sequence[str], narrated: Mapping[str, NarratedScene],
+) -> NarratedScene:
+    scene_id = bridge.before_scene_id if bridge.before_scene_id in narrated else order[-1]
+    return narrated[scene_id]
+
+
 # ── 2. persistence and approval ─────────────────────────────────────────
 
 def load_bridges(run_dir: Path) -> list[BridgeProposal]:
@@ -350,15 +772,20 @@ class PresenterRenderError(RuntimeError):
 
 @dataclass
 class PresenterSettings:
-    provider: str = "title-card"  # "title-card" | "d-id"
+    provider: str = "title-card"  # "title-card" | "gemini" | "d-id"
     layout: str = "full"
     profile_path: Optional[Path] = None
     avatar_image_url: Optional[str] = None
-    voice_id: str = "en-US-JennyNeural"
+    voice_id: str = "en-US-JennyNeural"  # D-ID stock voice
     max_presenter_seconds: float = 180.0
     width: int = 1280
     height: int = 720
     fps: int = 30
+    # Gemini: the prebuilt voice the narration uses, a worded fictional
+    # persona ("" = the default lecturer) and where raw clips are cached.
+    voice: str = DEFAULT_VOICE
+    persona: str = ""
+    cache_dir: Optional[Path] = None
 
 
 @dataclass
@@ -367,6 +794,8 @@ class PresenterRequest:
     text: str
     audio_path: Optional[Path]
     duration_seconds: float
+    # Seconds of Omni retakes this bridge may buy (None: one retake per clip).
+    retake_seconds: Optional[float] = None
 
 
 @dataclass
@@ -419,6 +848,9 @@ def build_presenter(
     For ``d-id`` the checks run in a fixed order (profile, consent and vendor
     verification, image URL, API key) and all of them pass before the vendor
     client is built, so a refused configuration can never reach the network.
+    ``gemini`` needs only ``GEMINI_API_KEY``: its persona is fictional and
+    described in words, never a real person's likeness, so no consent profile
+    is involved. Nothing here makes a network call.
     """
     if settings.layout != "full":
         raise PresenterConfigError(
@@ -426,9 +858,20 @@ def build_presenter(
         )
     if settings.provider == "title-card":
         return TitleCardPresenter(settings.width, settings.height, settings.fps)
+    if settings.provider == "gemini":
+        env = os.environ if environ is None else environ
+        api_key = (env.get("GEMINI_API_KEY") or "").strip()
+        if not api_key:
+            raise PresenterConfigError(
+                "GEMINI_API_KEY is not set; the gemini presenter cannot be used."
+            )
+        return GeminiPresenter(
+            api_key, voice=settings.voice, persona=settings.persona, cache_dir=settings.cache_dir,
+            width=settings.width, height=settings.height, fps=settings.fps,
+        )
     if settings.provider != "d-id":
         raise PresenterConfigError(
-            f"Unknown presenter provider {settings.provider!r}: use 'title-card' or 'd-id'."
+            f"Unknown presenter provider {settings.provider!r}: use 'title-card', 'gemini' or 'd-id'."
         )
 
     did = _did()
@@ -643,22 +1086,246 @@ class DIDPresenter:
 
     def _brand(self, raw: Path, output_path: Path, workdir: Path) -> None:
         """Fit the clip to the frame with the disclosure label, keeping its voice."""
-        info = media_probe.probe(str(raw))
-        if info is not None and info.audio is None:
-            raise PresenterRenderError("The D-ID clip has no audio track.")
-        label = _draw_label(workdir / "label.png", self.width, self.height)
-        background = "0x%02X%02X%02X" % BRAND_BACKGROUND
-        # The label is a transparent PNG laid over the frame: drawtext would
-        # need a font file path, which is not portable to Windows.
-        graph = (
-            f"[0:v]scale={self.width}:{self.height}:force_original_aspect_ratio=decrease,"
-            f"pad={self.width}:{self.height}:(ow-iw)/2:(oh-ih)/2:color={background},"
-            f"fps={self.fps},setsar=1[base];[base][1:v]overlay=0:0,format=yuv420p[v]"
+        _brand_clip(raw, output_path, workdir, self.width, self.height, self.fps, "D-ID clip")
+
+
+class GeminiPresenter:
+    """A fictional lecturer (Gemini Omni) who says the bridge in the narration's voice.
+
+    Build it through ``build_presenter``. The Omni engine is created on the
+    first render, so checking the configuration never builds a client. Clips
+    are cached by text and voice (``cache_dir``), carry the disclosure label,
+    and are re-encoded to the compositor's frame, rate, audio format and
+    loudness. The engine's Whisper check is off: it would be an OpenAI call
+    outside this run's cost ledger.
+    """
+
+    name = "gemini"
+    synthetic = True
+    speaks = True
+
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        voice: str = DEFAULT_VOICE,
+        persona: str = "",
+        cache_dir: Optional[Path] = None,
+        width: int = 1280,
+        height: int = 720,
+        fps: int = 30,
+        client: Any = None,
+    ):
+        if not api_key and client is None:
+            raise PresenterConfigError("A GEMINI_API_KEY is required for the gemini presenter.")
+        self._api_key = api_key
+        self._client = client
+        self.voice = voice
+        self.persona = persona
+        self.cache_dir = Path(cache_dir) if cache_dir else None
+        self.width, self.height, self.fps = width, height, fps
+        self._engine: Any = None
+
+    def __repr__(self) -> str:  # never show the key
+        return f"GeminiPresenter(voice={self.voice!r})"
+
+    @property
+    def engine(self) -> Any:
+        if self._engine is None:
+            omni = _omni()
+            self._engine = omni.GeminiOmniPresenter(
+                api_key=self._api_key, client=self._client,
+                persona=self.persona or omni.DEFAULT_PERSONA,
+                use_default_transcriber=False, cache_dir=self.cache_dir, voice=self.voice,
+            )
+        return self._engine
+
+    def estimated_cost_usd(self, request: PresenterRequest) -> float:
+        return omni_cost_usd(request.text, request.retake_seconds)
+
+    def render(self, request: PresenterRequest, output_path: Path) -> PresenterClip:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        raw = output_path.with_name(f"{output_path.stem}.omni{output_path.suffix}")
+        engine: Any = None
+        try:
+            engine = self.engine
+            # The engine keeps its lecturer's reference frame beside the clips;
+            # a resumed run picks it up so the same person appears throughout.
+            reference = output_path.parent / "presenter_reference.png"
+            if getattr(engine, "reference_image", None) is None and reference.is_file():
+                engine.reference_image = reference
+            taken = len(getattr(engine, "clips", []))
+            # Held to the retakes this bridge's reservation paid for.
+            engine.retake_seconds_left = request.retake_seconds
+            spoken, seconds = engine.speak(request.text, str(raw))
+            takes = list(getattr(engine, "clips", []))[taken:]
+            with tempfile.TemporaryDirectory() as tmp:
+                _brand_clip(Path(spoken), output_path, Path(tmp), self.width, self.height,
+                            self.fps, "Gemini presenter clip")
+        except PresenterRenderError as exc:
+            raise PresenterRenderError(self._redact(exc), code=exc.code) from None
+        except Exception as exc:
+            raise PresenterRenderError(self._redact(f"{type(exc).__name__}: {exc}")) from None
+        finally:
+            if engine is not None:
+                engine.retake_seconds_left = None
+        return PresenterClip(
+            path=output_path,
+            duration_seconds=_media_seconds(output_path) or _positive(seconds) or MIN_CLIP_SECONDS,
+            synthetic=True,
+            provider=self.name,
+            detail={
+                "bridge_id": request.bridge_id,
+                "voice": self.voice,
+                "clips": len(_omni().split_for_clips(request.text)),
+                "raw_seconds": round(float(seconds or 0.0), 3),
+                # Omni bills the video length requested for every generated
+                # take (a retake too), not the trimmed clip that is kept.
+                "billed_seconds": float(sum(
+                    float(take.get("seconds") or 0.0) for take in takes if not take.get("cached")
+                )),
+                "disclosure": DISCLOSURE_LABEL,
+                # Every part came from the clip cache: nothing was generated or billed.
+                "cached": bool(takes) and all(take.get("cached") for take in takes),
+            },
         )
-        _encode([
-            "-i", str(raw), "-i", str(label), "-filter_complex", graph,
-            "-map", "[v]", "-map", "0:a:0", "-af", NARRATION_FILTER,
-        ], output_path, "D-ID clip branding")
+
+    def _redact(self, text: Any) -> str:
+        message = str(text)[:600]
+        return message.replace(self._api_key, "[REDACTED]") if self._api_key else message
+
+
+def omni_clip_seconds(text: str) -> int:
+    """Seconds of Omni video ``text`` is requested as: each clip chunk rounded up."""
+    omni = _omni()
+    return sum(omni.clip_seconds(chunk) for chunk in omni.split_for_clips(text))
+
+
+def _retake_seconds_per_clip(text: str) -> list[int]:
+    """Seconds one retake of each clip of ``text`` requests (a cut-off take gets more time)."""
+    omni = _omni()
+    return [
+        min(omni.MAX_CLIP_SECONDS, omni.clip_seconds(chunk) + omni.CUT_OFF_RETRY_EXTRA_SECONDS)
+        for chunk in omni.split_for_clips(text)
+    ]
+
+
+def omni_retake_seconds(text: str) -> float:
+    """The most retake video the engine requests for ``text`` unbudgeted: one per clip."""
+    return float(sum(_retake_seconds_per_clip(text)))
+
+
+def omni_cost_usd(text: str, retake_seconds: Optional[float] = None) -> float:
+    """Reservation for one Gemini bridge: its clips plus the retakes it may buy.
+
+    Omni bills the requested length of every take. With ``retake_seconds``
+    the engine is held to that much retake video, so this is a ceiling;
+    without it, one retake of every clip is allowed for.
+    """
+    retakes = omni_retake_seconds(text) if retake_seconds is None else max(0.0, retake_seconds)
+    return (omni_clip_seconds(text) + retakes) * OMNI_USD_PER_SECOND
+
+
+def presenter_usd_per_second(provider_name: str) -> float:
+    """Settlement rate for measured presenter video, by provider name."""
+    return {"gemini": OMNI_USD_PER_SECOND, "d-id": DID_USD_PER_SECOND}.get(provider_name, 0.0)
+
+
+def expected_clip_seconds(bridge: BridgeProposal, provider_name: str) -> float:
+    """How long the rendered clip of ``bridge`` will run, for the presenter cap.
+
+    The Gemini lecturer is planned at its measured pace with pauses
+    (PLANNED_PRESENTER_WORDS_PER_SECOND), and each part keeps a breath of
+    quiet at each end; other providers keep the bridge's own estimate.
+    """
+    if provider_name != "gemini":
+        return bridge.estimated_seconds
+    omni = _omni()
+    return sum(
+        len(chunk.split()) / PLANNED_PRESENTER_WORDS_PER_SECOND + omni.LEAD_SECONDS + omni.TAIL_SECONDS
+        for chunk in omni.split_for_clips(bridge.text)
+    )
+
+
+def _request_for(bridge: BridgeProposal) -> PresenterRequest:
+    return PresenterRequest(
+        bridge_id=bridge.bridge_id, text=bridge.text, audio_path=None,
+        duration_seconds=bridge.estimated_seconds,
+    )
+
+
+def expected_cost_usd(bridge: BridgeProposal, provider: PresenterProvider) -> float:
+    """What one bridge costs in a single take of each clip (no retakes)."""
+    if provider.name == "gemini":
+        return omni_clip_seconds(bridge.text) * OMNI_USD_PER_SECOND
+    return float(provider.estimated_cost_usd(_request_for(bridge)))
+
+
+def presenter_hold_usd(bridges: Sequence[BridgeProposal], provider: PresenterProvider) -> float:
+    """Dollars to keep back so every bridge in ``bridges`` can still be rendered.
+
+    A single take of each, plus one retake of the longest clip among them.
+    Retakes beyond that are paid only from money no later bridge needs
+    (``retake_seconds_within``): on the Continuum Mechanics lecture one
+    retake spent what the last planned intro needed, and it was dropped.
+    """
+    if not bridges:
+        return 0.0
+    retake = 0.0
+    if provider.name == "gemini":
+        retake = max(max(_retake_seconds_per_clip(bridge.text)) for bridge in bridges) * OMNI_USD_PER_SECOND
+    return sum(expected_cost_usd(bridge, provider) for bridge in bridges) + retake
+
+
+def retake_seconds_within(
+    spare_usd: float, bridge: BridgeProposal, provider: PresenterProvider,
+) -> Optional[float]:
+    """Seconds of retakes ``bridge`` may buy, or None for a provider without retakes.
+
+    ``spare_usd`` is what the run can still spend once every later planned
+    bridge's single take is covered; whatever this bridge's own takes leave
+    of it may go to retakes, up to one per clip.
+    """
+    if provider.name != "gemini":
+        return None
+    affordable = (spare_usd - expected_cost_usd(bridge, provider)) / OMNI_USD_PER_SECOND
+    return max(0.0, min(omni_retake_seconds(bridge.text), affordable))
+
+
+def _omni() -> Any:
+    # Imported on demand, like the D-ID module: the title-card path never loads it.
+    from src.agents import gemini_presenter
+
+    return gemini_presenter
+
+
+def _brand_clip(
+    raw: Path, output_path: Path, workdir: Path, width: int, height: int, fps: int, what: str,
+) -> None:
+    """Fit a talking clip to the frame under the disclosure label, keeping its voice.
+
+    The audio is brought to the narration's loudness (``speech_level_filter``:
+    measured gain under a peak limiter, because a few-second clip normalised
+    in one pass came out 1.5-2 LU quiet) and encoded with the compositor's
+    codecs, so presenter and Manim segments join as uniform media.
+    """
+    info = media_probe.probe(str(raw))
+    if info is not None and info.audio is None:
+        raise PresenterRenderError(f"The {what} has no audio track.")
+    audio_filter = speech_level_filter(raw)
+    label = _draw_label(workdir / "label.png", width, height)
+    background = "0x%02X%02X%02X" % BRAND_BACKGROUND
+    # The label is a transparent PNG laid over the frame: drawtext would
+    # need a font file path, which is not portable to Windows.
+    graph = (
+        f"[0:v]scale={width}:{height}:force_original_aspect_ratio=decrease,"
+        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color={background},"
+        f"fps={fps},setsar=1[base];[base][1:v]overlay=0:0,format=yuv420p[v]"
+    )
+    _encode([
+        "-i", str(raw), "-i", str(label), "-filter_complex", graph,
+        "-map", "[v]", "-map", "0:a:0", "-af", audio_filter,
+    ], output_path, f"{what} branding")
 
 
 def credits_card(
@@ -750,6 +1417,11 @@ def bridge_fingerprint(bridge: BridgeProposal, settings: PresenterSettings) -> d
         "layout": settings.layout,
         "voice_id": settings.voice_id if settings.provider == "d-id" else None,
         "avatar_image_url": settings.avatar_image_url if settings.provider == "d-id" else None,
+        "voice": settings.voice if settings.provider == "gemini" else None,
+        "persona": settings.persona if settings.provider == "gemini" else None,
+        # Clips made before takes were checked for a cut-off ending are made
+        # again (unchanged takes come back from the clip cache, unpaid).
+        "clip_check": GEMINI_CLIP_CHECK if settings.provider == "gemini" else None,
         "frame": [settings.width, settings.height, settings.fps],
     }
 

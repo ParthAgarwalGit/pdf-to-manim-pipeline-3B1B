@@ -49,10 +49,11 @@ def _info(video=None, audio=None, duration=None, size=(1280, 720), fps=30.0, cha
 class FakeProbes(MediaProbes):
     """Media facts keyed by path; mutate ``facts`` to simulate a repair."""
 
-    def __init__(self, facts, loudness=None, silences=None, fix_loudness=True):
+    def __init__(self, facts, loudness=None, silences=None, fix_loudness=True, edges=None):
         self.facts = facts
         self.loud = loudness or {}
         self.quiet = silences or {}
+        self.speech_edges = edges or {}
         self.fix_loudness = fix_loudness
         self.normalized: list[str] = []
         self.silence_calls: list[tuple[str, dict]] = []
@@ -61,6 +62,8 @@ class FakeProbes(MediaProbes):
             loudness=lambda path: self.loud.get(str(path), Loudness(-16.0, -3.0)),
             silences=self._silences,
             normalize=self._normalize,
+            # A narration lead-in and the scene-end pause, unless told otherwise.
+            edges=lambda path: self.speech_edges.get(str(path), (0.15, 2.0)),
         )
 
     def _silences(self, path, **kwargs):
@@ -128,8 +131,29 @@ class TestSceneChecks:
         checks = check_scene(clip, FakeProbes(_facts(clip, 6.0, 6.0)))
         assert [check.check for check in checks] == [
             "streams", "av_duration", "narration_intact", "narration_gaps", "loudness",
+            "speech_edges",
         ]
         assert all(check.passed is True for check in checks)
+
+    def test_speech_at_a_clip_edge_fails(self, tmp_path):
+        clip = _clip(tmp_path)
+        composed = str(clip.composed_path)
+        cases = {
+            (0.15, 0.4): None,
+            (0.0, 0.4): "speech starts on the clip's first frame",
+            (0.15, 0.02): "speech runs to the clip's last frame",
+        }
+        for edges, problem in cases.items():
+            probes = FakeProbes(_facts(clip, 6.0, 6.0), edges={composed: edges})
+            check = _by_check(check_scene(clip, probes))["speech_edges"]
+            assert check.passed is (problem is None), edges
+            assert check.measured == {"lead_quiet_seconds": edges[0], "tail_quiet_seconds": edges[1]}
+            if problem:
+                assert problem in check.message and check.severity == "high"
+        unmeasured = FakeProbes(_facts(clip, 6.0, 6.0))
+        unmeasured.speech_edges = {composed: None}
+        check = _by_check(check_scene(clip, unmeasured))["speech_edges"]
+        assert check.passed is None and check.severity == "info"
 
     def test_frozen_tail_fails_with_recompose(self, tmp_path):
         clip = _clip(tmp_path, narration=7.4)

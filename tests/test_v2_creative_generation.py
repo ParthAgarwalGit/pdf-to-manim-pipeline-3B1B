@@ -7,6 +7,7 @@ import pytest
 from manim import Text
 
 from src.pipeline_v2.generation import generation_request
+from src.pipeline_v2.prompt_text import CODEGEN_STYLE_RULES
 from src.pipeline_v2.instrumentation import (
     deinstrument_scene_code,
     instrument_scene_code,
@@ -99,7 +100,8 @@ def test_generation_request_is_compact_and_free_of_tracking_bookkeeping():
         }],
     )
 
-    assert len(system) < 1800
+    # The shared style rules (prompt_text.CODEGEN_STYLE_RULES) are appended on purpose.
+    assert len(system) < 1800 + len(CODEGEN_STYLE_RULES)
     assert len(prompt) < 4000
     assert "register_artifact" not in system + prompt
     assert "place_in_region" not in system + prompt
@@ -312,3 +314,114 @@ def _section_durations(code: str) -> dict[str, float]:
                 run_time = next(item.value.value for item in call.keywords if item.arg == "run_time")
                 durations[active] += float(run_time)
     return durations
+
+
+GLYPH_COLORED_SCENE = r'''
+from manim import *
+
+class GeneratedScene(Scene):
+    def construct(self):
+        self.next_section("beat_1")
+        step = MathTex(r"\bar{z}_1 = \hat{w}_F^T \hat{\mu}_1 = 52", font_size=29).scale_to_fit_width(5.3)
+        step[0][0:3].set_color(RED_C)
+        step[0][11:13].set_color(RED_C)
+        parts = MathTex(r"\bar{z}_1", "=", "52")
+        parts[2].set_color(RED_C)
+        nodes = VGroup(VGroup(Circle(), Dot()), VGroup(Circle(), Dot()))
+        nodes[0][0].set_color(BLUE)
+        for index in (14, 15):
+            step[0][index].set_fill(GOLD_C)
+        self.play(Write(step), Write(parts), Create(nodes), step[0][3:5].animate.set_color(GREEN), run_time=2)
+        self.next_section("beat_2")
+        self.wait(2)
+'''
+
+
+def test_instrumentation_drops_formula_colors_chosen_by_glyph_position():
+    result = instrument_scene_code(
+        GLYPH_COLORED_SCENE, class_name="V2Scene01", scene=_scene(), contract=_contract(),
+    )
+
+    # The glyph-position colorings of the MathTex are gone; the loop that held
+    # one keeps a pass so the code stays valid.
+    assert result.dropped_glyph_colors == (
+        "step[0][0:3].set_color(RED_C)",
+        "step[0][11:13].set_color(RED_C)",
+        "step[0][index].set_fill(GOLD_C)",
+    )
+    assert "step[0][11:13]" not in result.code and "set_fill(GOLD_C)" not in result.code
+    ast.parse(result.code)
+    # Whole parts, other objects' indexing and animations are left alone.
+    assert "parts[2].set_color(RED_C)" in result.code
+    assert "nodes[0][0].set_color(BLUE)" in result.code
+    assert "step[0][3:5].animate.set_color(GREEN)" in result.code
+
+
+def test_codegen_rules_ask_for_formulas_colored_by_part():
+    assert "Color a formula by its parts, never by glyph position" in CODEGEN_STYLE_RULES
+    assert 'eq[4].set_color(RED_C)' in CODEGEN_STYLE_RULES
+    assert r"\hat{w}_F^T is four" in CODEGEN_STYLE_RULES
+
+
+def test_tracked_scene_finds_formula_parts_drawn_in_two_colors():
+    from manim import BLUE, RED, MathTex
+    from src.pipeline_v2.tracked_scene import split_color_parts
+
+    shipped = MathTex(r"\bar{z}_1 = \hat{w}_F^T \hat{\mu}_1 = 52")
+    shipped[0][11:13].set_color(RED)  # the LDA scene's slip: "5" red, "2" white
+    assert split_color_parts(shipped) == [r"\bar{z}_1 = \hat{w}_F^T \hat{\mu}_1 = 52"]
+    parts = MathTex(r"\bar{z}_1", "=", "52")
+    parts[2].set_color(RED)
+    assert split_color_parts(parts) == []  # one color per part is the intended way
+    whole = MathTex("x = 1", color=BLUE)
+    assert split_color_parts(whole) == []
+    gradient = MathTex("abc").set_color_by_gradient(RED, BLUE)
+    assert split_color_parts(gradient) == []  # a style, not a slip
+
+
+def test_trace_with_a_split_color_formula_is_an_error_finding(tmp_path):
+    from src.pipeline_v2.diagnostics import analyze_trace
+
+    trace = tmp_path / "trace.jsonl"
+    record = {
+        "checkpoint": 0, "event": "final", "time": 3.0, "beat_id": "beat_1",
+        "objects": [{
+            "artifact_id": "visual", "object_id": "visual", "trace_path": "0",
+            "category": "primary_visual", "class_name": "MathTex",
+            "bounds": {"left": -1, "right": 1, "bottom": -0.5, "top": 0.5, "width": 2, "height": 1},
+            "split_color_parts": ["= 52"],
+        }],
+    }
+    trace.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+    findings = analyze_trace(_contract(), _scene(), trace, 5.0, enforce_contract=False)
+
+    (finding,) = [item for item in findings if item.code == "FORMULA_SPLIT_COLOR"]
+    assert finding.severity == "error" and '"= 52"' in finding.message
+    assert finding.artifact_ids == ["visual"] and finding.timestamp == 3.0
+
+
+def test_a_formula_mid_colour_change_is_not_a_split_colour(tmp_path):
+    # Seen on a real lecture: labels made with one color= were reported at
+    # 25/50/75 percent samples while a colour change swept across them.
+    from src.pipeline_v2.diagnostics import analyze_trace
+
+    def record(event, time):
+        return {
+            "checkpoint": 0, "event": event, "time": time, "beat_id": "beat_1",
+            "objects": [{
+                "artifact_id": "visual", "object_id": "visual", "trace_path": "0",
+                "category": "primary_visual", "class_name": "MathTex",
+                "bounds": {"left": -1, "right": 1, "bottom": -0.5, "top": 0.5, "width": 2, "height": 1},
+                "split_color_parts": [r"t\text{ (h)}"],
+            }],
+        }
+
+    trace = tmp_path / "trace.jsonl"
+    trace.write_text(json.dumps(record("play_sample", 1.0)) + "\n", encoding="utf-8")
+    findings = analyze_trace(_contract(), _scene(), trace, 5.0, enforce_contract=False)
+    assert not [item for item in findings if item.code == "FORMULA_SPLIT_COLOR"]
+
+    trace.write_text(json.dumps(record("play", 2.0)) + "\n", encoding="utf-8")
+    findings = analyze_trace(_contract(), _scene(), trace, 5.0, enforce_contract=False)
+    assert [item.code for item in findings if item.code == "FORMULA_SPLIT_COLOR"] == ["FORMULA_SPLIT_COLOR"]
