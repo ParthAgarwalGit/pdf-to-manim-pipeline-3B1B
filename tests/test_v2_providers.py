@@ -255,3 +255,41 @@ def test_deterministic_bad_request_is_unbilled_and_not_retried(monkeypatch, tmp_
     failure = next(event for event in events if event["event"] == "api_call_failed")
     assert failure["billed"] is False
     store.close()
+
+
+def test_gemini_clients_give_up_on_a_stalled_request(monkeypatch, tmp_path):
+    # Without a timeout one dropped connection hung two lecture renders for
+    # 30 minutes; every Gemini client now abandons a request after 15 minutes.
+    from types import SimpleNamespace
+
+    from google import genai
+
+    from src.pipeline_v2.providers import GOOGLE_REQUEST_TIMEOUT_MS
+
+    seen = []
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            seen.append(kwargs.get("http_options"))
+            self.models = SimpleNamespace(generate_content=self._answer)
+
+        @staticmethod
+        def _answer(**_kwargs):
+            return SimpleNamespace(
+                text="ok", usage_metadata=None, candidates=[], prompt_feedback=None,
+                model_version="m",
+            )
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-real")
+    monkeypatch.setattr(genai, "Client", FakeClient)
+    for call in (
+        lambda: ProviderRouter._invoke("google", "m", "s", "p", 10, None),
+        lambda: ProviderRouter._invoke_google_vision("m", "s", "p", [], 10),
+    ):
+        try:
+            call()
+        except Exception:
+            pass  # the fake answer may not parse; only the client options matter
+    assert len(seen) == 2
+    assert all(options is not None and options.timeout == GOOGLE_REQUEST_TIMEOUT_MS for options in seen)
+    assert GOOGLE_REQUEST_TIMEOUT_MS >= 2 * 330_000  # twice the longest real call

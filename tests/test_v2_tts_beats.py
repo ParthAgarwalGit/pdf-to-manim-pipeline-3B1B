@@ -182,7 +182,8 @@ def test_without_style_metadata_the_plain_request_still_sends_only_the_words(mon
             return SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(parts=[part]))])
 
     class FakeClient:
-        def __init__(self, api_key=None):
+        def __init__(self, api_key=None, http_options=None):
+            assert http_options is not None and http_options.timeout  # never an unbounded wait
             self.models = FakeModels()
 
     monkeypatch.setattr(tts, "_interactions_tts", styled_unavailable)

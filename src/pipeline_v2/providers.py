@@ -19,6 +19,12 @@ from .state import BudgetExceeded, RunStore
 
 T = TypeVar("T", bound=BaseModel)
 STRUCTURED_OUTPUT_VERSION = "v2-structured-4"
+# A Gemini call with no answer after this long is abandoned. Without it a
+# dropped connection hung a whole run (two lectures sat 30 min on one call).
+# The longest real calls took about 5.5 min (narration); 15 min leaves room
+# for a slow day. The router treats the timeout as an uncertain, possibly
+# billed failure, so the stage fails and the run can be resumed.
+GOOGLE_REQUEST_TIMEOUT_MS = 900_000
 GOOGLE_STRUCTURED_THINKING_BUDGET = 1024
 
 # USD per 1M units, (input, output). The gemini-4-argon price doubles to
@@ -541,7 +547,10 @@ class ProviderRouter:
             from google import genai
             from google.genai import types
 
-            client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+            client = genai.Client(
+                api_key=os.environ["GEMINI_API_KEY"],
+                http_options=types.HttpOptions(timeout=GOOGLE_REQUEST_TIMEOUT_MS),
+            )
             config_kwargs: dict[str, Any] = {
                 "system_instruction": system,
                 "max_output_tokens": max_output_tokens,
@@ -599,7 +608,10 @@ class ProviderRouter:
         from google import genai
         from google.genai import types
 
-        client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+        client = genai.Client(
+            api_key=os.environ["GEMINI_API_KEY"],
+            http_options=types.HttpOptions(timeout=GOOGLE_REQUEST_TIMEOUT_MS),
+        )
         contents: list[Any] = [prompt]
         for path in image_paths:
             mime_type = "image/png" if path.suffix.lower() == ".png" else "image/jpeg"
