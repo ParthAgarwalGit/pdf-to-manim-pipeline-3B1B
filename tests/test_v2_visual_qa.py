@@ -394,3 +394,24 @@ def test_a_defect_is_confirmed_across_the_frames_it_was_seen_in(tmp_path):
     assert router.images[1] == ["confirm-00-0.png", "confirm-00-1.png"]
     assert [(item.code, item.timestamp) for item in findings] == [("VISUAL_TEXT_OVERLAP", 2.25)]
     assert Path(findings[0].screenshot_path).name == "confirm-00-1.png"  # where it was seen
+
+
+def test_split_color_is_a_visual_defect_with_its_own_confirmation():
+    from src.pipeline_v2.prompt_text import (
+        REPAIR_RECIPES, visual_qa_confirm_instructions, visual_qa_instructions,
+    )
+    from src.pipeline_v2.visual_qa import FINDING_CODES, VISUAL_ERROR_CODES
+
+    assert FINDING_CODES["split_color"] == ("VISUAL_SPLIT_COLOR", "error")
+    assert "VISUAL_SPLIT_COLOR" in VISUAL_ERROR_CODES  # unrepaired, it flags the run
+    (defect,) = parse_defects({"defects": [
+        {"kind": "split_color", "images": [2], "best": 2, "what": "'52' has a red 5 and a white 2"},
+    ]}, image_count=3)
+    assert defect.kind == "split_color"
+    first_look = visual_qa_instructions([1.0, 2.5])
+    assert "- split_color:" in first_look and '"52" with a red 5 and a white 2' in first_look
+    assert "different terms of a formula in different colors" in first_look  # not a defect
+    confirm = visual_qa_confirm_instructions("split_color", "52 in two colors")
+    assert "drawn in a single color" in confirm and "nothing crosses it" not in confirm
+    assert "nothing crosses it" in visual_qa_confirm_instructions("text_overlap", "x")
+    assert "FORMULA_SPLIT_COLOR or VISUAL_SPLIT_COLOR" in REPAIR_RECIPES

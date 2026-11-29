@@ -548,9 +548,21 @@ def test_unapproved_opening_moves_hook_into_narration(harness, tmp_path):
 # 7 & 8 ─────────────────────────────────────────────────────────────────────
 
 
+TRANSITION = "Something about the second square still needs explaining, and it matters here."
+
+
 @pytest.fixture
 def two_bridges(monkeypatch):
-    # The fixture lesson is short; place a bridge before every scene.
+    # The fixture lesson is short; place a bridge before every scene. Keyless
+    # runs keep the deterministic text, so give the transition a real
+    # sentence: template text is refused in a planned lesson.
+    monkeypatch.setattr(presenter, "BRIDGE_EVERY_SECONDS", 1.0)
+    monkeypatch.setattr(presenter, "TYPICAL_BRIDGE_SECONDS", 1.0)
+    monkeypatch.setattr(presenter, "_transition_text", lambda previous, following: TRANSITION)
+
+
+@pytest.fixture
+def template_transition(monkeypatch):
     monkeypatch.setattr(presenter, "BRIDGE_EVERY_SECONDS", 1.0)
     monkeypatch.setattr(presenter, "TYPICAL_BRIDGE_SECONDS", 1.0)
 
@@ -786,3 +798,46 @@ def test_short_quiet_clip_is_brought_to_narration_loudness(tmp_path):
     assert after is not None
     assert abs(after.integrated - (-16.0)) <= 1.0, after
     assert after.true_peak <= -1.0, after
+
+
+def test_template_bridge_is_refused_and_the_run_flagged(harness, template_transition, tmp_path):
+    result = PipelineV2(_config(tmp_path, approve_bridges=True)).run(FIXTURE)
+
+    assert result.final_video_path, result.message
+    run_dir = Path(result.run_directory)
+    bridges = load_bridges(run_dir)
+    assert presenter.is_template_text(bridges[1].text)  # keyless: "We have just looked at ..."
+    assert [call["text"] for call in harness.speak] == [HOOK]  # the template is never spoken
+    render = json.loads((run_dir / "presenter" / "render.json").read_text(encoding="utf-8"))
+    assert [(b["status"], b["reason"]) for b in render["bridges"]] == [
+        ("rendered", None), ("skipped", "template"),
+    ]
+    assert render["problems"] and "template text" in render["problems"][0]
+    assert result.delivery_status == "needs_review"
+    assert any(line.startswith("Presenter: bridge_002") for line in result.delivery_summary)
+    assert len(_named(run_dir, "presenter_review_needed")) == 1
+
+
+def test_presenter_problems_name_every_planned_bridge_kept_off_camera():
+    records = [
+        {"bridge_id": "b1", "kind": "opening", "before_scene_id": "s1", "status": "title card", "reason": "budget"},
+        {"bridge_id": "b2", "kind": "intro", "before_scene_id": "s3", "status": "rendered", "reason": None},
+        {"bridge_id": "b3", "kind": "intro", "before_scene_id": "s5", "status": "skipped", "reason": "budget"},
+        {"bridge_id": "b4", "kind": "intro", "before_scene_id": "s7", "status": "failed", "reason": "timeout"},
+        {"bridge_id": "b5", "kind": "intro", "before_scene_id": "s9", "status": "skipped", "reason": "presenter_seconds"},
+        {"bridge_id": "b6", "kind": "intro", "before_scene_id": "s11", "status": "skipped", "reason": "presenter_seconds"},
+        {"bridge_id": "b7", "kind": "intro", "before_scene_id": "s13", "status": "skipped", "reason": "scene_missing"},
+    ]
+    planned = ["b1", "b2", "b3", "b4", "b5", "b7"]  # b6 was left out by the plan itself
+
+    problems = presenter.presenter_problems(records, planned, "gemini")
+
+    assert [problem.split(" ")[0] for problem in problems] == ["b1", "b3", "b4", "b5"]
+    assert "title card instead of the presenter (budget)" in problems[0]
+    assert "run budget ran out" in problems[1] and "timeout" in problems[2]
+    assert presenter.presenter_problems(records[:1], ["b1"], "title-card") == []
+    assert presenter.is_template_text(
+        "We have just looked at Part 1. Keep that picture in mind as we move on. Next, I want "
+        "to turn to Part 2."
+    )
+    assert not presenter.is_template_text(TRANSITION)

@@ -223,6 +223,54 @@ def frame_activity(path: str, fps: float = ACTIVITY_FPS) -> Optional[List[float]
     return [0.0] + [float(x) for x in changed]
 
 
+# Speech-edge measurement: 20 ms windows, speech judged against the clip's
+# own noise floor (generated speech is rarely over digital silence).
+EDGE_WINDOW_SECONDS = 0.02
+
+
+def speech_edges(path: str) -> Optional[Tuple[float, float]]:
+    """(quiet before the first speech, quiet after the last speech) of a clip, in seconds.
+
+    Speech is anything well above the clip's own noise floor: the level is
+    30 dB under its loud parts (90th percentile of 20 ms windows) but at
+    least 10 dB over its quiet parts (10th percentile), and never more than
+    10 dB under the loud parts, so a clip that is speech throughout still
+    reads as speech to its edges. None when the clip cannot be read, is
+    shorter than ten windows, or has one steady level (no speech to find).
+    """
+    try:
+        import numpy as np
+    except ImportError:  # pragma: no cover - numpy ships with the pipeline
+        return None
+    try:
+        result = subprocess.run(
+            [get_ffmpeg(), "-v", "error", "-i", str(path), "-vn", "-ac", "1", "-ar", "16000",
+             "-f", "s16le", "-"],
+            capture_output=True, timeout=120, stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    samples = np.frombuffer(result.stdout, dtype=np.int16).astype(float)
+    window = int(16000 * EDGE_WINDOW_SECONDS)
+    count = len(samples) // window
+    if count < 10:
+        return None
+    rms = np.sqrt((samples[: count * window].reshape(count, window) ** 2).mean(axis=1))
+    level = 20 * np.log10(np.maximum(rms, 1.0))
+    speech, floor = np.percentile(level, 90), np.percentile(level, 10)
+    if speech - floor < 10.0:
+        return None
+    loud = np.flatnonzero(level > min(max(speech - 30.0, floor + 10.0), speech - 10.0))
+    if len(loud) == 0:
+        return None
+    return (
+        float(loud[0] * EDGE_WINDOW_SECONDS),
+        float((count - (loud[-1] + 1)) * EDGE_WINDOW_SECONDS),
+    )
+
+
 def normalize_audio_track(src: str, dst: str, measured: Optional[Loudness] = None) -> bool:
     """Re-encode ``src`` with its audio normalized to the delivery target.
 

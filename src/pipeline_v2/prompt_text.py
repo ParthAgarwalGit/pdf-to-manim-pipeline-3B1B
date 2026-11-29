@@ -460,13 +460,14 @@ How to fix each kind of finding (object names in findings are variable names in 
 - VISUAL_TEXT_OVERLAP: seen in the rendered video at the time in the message, often while something moves; the first images show it. Find the objects from what their text says. Move the label beside its target on a free side, fade the older text before the newer appears, keep a line's end at a node's border, or make a moving object's label follow it with an updater so nothing crosses it at any moment.
 - VISUAL_CUT_OFF: seen in the rendered video: part of an object leaves the frame at that time, often at the end of a move or as a group grows. Keep every position it reaches inside x from -6.6 to 6.6 and y from -3.6 to 3.6: shift or scale the group, or shorten the move.
 - VISUAL_CROWDED: objects pile up at that time. Spread them out or fade what the narration has finished with.
+- FORMULA_SPLIT_COLOR or VISUAL_SPLIT_COLOR: one number, word or symbol of a formula is drawn in two colors because its characters were colored by position. Rebuild that formula from separate strings, one per piece that gets its own color (MathTex(r"\\bar{z}_1", "=", "52")), color whole parts (eq[2].set_color(...)), and remove every coloring or highlight that indexes glyphs (eq[0][3:5], eq[0][-2:]).
 Fix every listed finding, starting with the first; change nothing else."""
 
 
 # ── visual QA ───────────────────────────────────────────────────────────
 
 # Defect kinds the visual check may report.
-VISUAL_QA_KINDS = ("text_overlap", "line_through_text", "cut_off", "pile_up")
+VISUAL_QA_KINDS = ("text_overlap", "line_through_text", "cut_off", "pile_up", "split_color")
 
 
 def visual_qa_instructions(timestamps: list[float]) -> str:
@@ -479,8 +480,9 @@ Report a defect only when it is clearly visible:
 - line_through_text: a line, arrow, curve or shape edge drawn across the letters of a label or formula.
 - cut_off: text or a shape partly outside the edge of the frame.
 - pile_up: several objects stacked so close together that you cannot tell them apart.
+- split_color: one number, word or symbol drawn in two colors, as if a coloring slipped by a character: "52" with a red 5 and a white 2, "Boundary" with a white B and a gold "oundary", a subscript colored apart from its letter.
 
-Do not report: a label beside or inside the shape it names; text on a filled box made for it; an arrow that ends at the border of a node; objects that are merely near each other; text that is still being written or fading in or out; anything about style, color or design.
+Do not report: a label beside or inside the shape it names; text on a filled box made for it; an arrow that ends at the border of a node; objects that are merely near each other; text that is still being written or fading in or out; different terms of a formula in different colors; anything else about style, color or design.
 
 Report each problem once: list every image it appears in, give the one image that shows it most clearly ("best"), and say which objects in plain words (what the text says and where it is), so someone can find it in the code.
 
@@ -494,9 +496,21 @@ def visual_qa_confirm_instructions(kind: str, what: str, frame_count: int = 1) -
     else:
         shown = f"Here are {frame_count} frames, in order,"
         look = "Look closely at each image. Is that exact defect clearly visible in at least one of them"
+    if kind == "split_color":
+        reject = (
+            "Answer no if every number, word and symbol is drawn in a single color (different "
+            "terms in different colors are fine), if the described text is not in the image, or "
+            "if it is still being drawn or changing color."
+        )
+    else:
+        reject = (
+            "Answer no if the objects are only near each other, if the text is fully readable and "
+            "nothing crosses it, if the described objects are not in the image, or if it is "
+            "something still being drawn."
+        )
     return f"""{shown} from an animated math explainer. A first look reported this layout defect ({kind.replace('_', ' ')}): "{what}"
 
-{look}, so that a viewer would notice it? Answer no if the objects are only near each other, if the text is fully readable and nothing crosses it, if the described objects are not in the image, or if it is something still being drawn.
+{look}, so that a viewer would notice it? {reject}
 
 Return only JSON: {{"visible": true or false, "frame": the number of the image that shows it most clearly (1 if only one), "where": "where in the frame, in a few words, or empty"}}"""
 

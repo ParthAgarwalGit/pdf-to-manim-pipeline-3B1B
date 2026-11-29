@@ -35,6 +35,39 @@ SAFE_MARGIN = 0.4
 MIN_FIT_SCALE = 0.6
 
 
+# Formulas are built from parts (the strings given to MathTex), and a part is
+# meant to carry one color. Glyphs of one part in different colors mean they
+# were colored by position, and TeX glyph counts drift from the source, so
+# the color sits on the wrong characters ("5" red and "2" white in "52").
+FORMULA_CLASS_NAMES = {"MathTex", "SingleStringMathTex", "Tex"}
+
+
+def split_color_parts(mobject) -> list[str]:
+    """The TeX of each part of a formula whose visible glyphs are not all one color.
+
+    A gradient (every glyph its own color, three or more glyphs) is a style,
+    not a slip, and is not reported.
+    """
+    parts = list(getattr(mobject, "submobjects", None) or [])
+    if type(mobject).__name__ == "SingleStringMathTex" and not hasattr(mobject, "tex_strings"):
+        parts = [mobject]
+    found: list[str] = []
+    for part in parts:
+        try:
+            glyphs = [
+                glyph for glyph in part.family_members_with_points()
+                if float(glyph.get_fill_opacity()) > 0.05
+            ]
+            colors = [glyph.get_fill_color().to_hex().upper() for glyph in glyphs]
+        except Exception:  # an unusual part is not worth failing a render over
+            continue
+        distinct = set(colors)
+        gradient = len(colors) >= 3 and len(distinct) == len(colors)
+        if len(distinct) > 1 and not gradient:
+            found.append(str(getattr(part, "tex_string", "") or "").strip() or "?")
+    return found
+
+
 def text_only(mobject) -> bool:
     """True when ``mobject`` is text or math, or a plain group of nothing else."""
 
@@ -569,6 +602,10 @@ class TrackedScene(Scene):
                     "bounds": self._bounds(mobject),
                     "_mobject": mobject,
                 })
+                if class_name in FORMULA_CLASS_NAMES:
+                    split = split_color_parts(mobject)
+                    if split:
+                        objects[-1]["split_color_parts"] = split
         return objects
 
     @classmethod

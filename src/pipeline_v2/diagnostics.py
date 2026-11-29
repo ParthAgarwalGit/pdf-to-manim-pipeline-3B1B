@@ -121,6 +121,7 @@ def analyze_trace(
         last_timestamp_by_beat[beat_id] = timestamp
         for item in objects:
             artifact_id = item.get("artifact_id")
+            _formula_color_checks(findings, seen_keys, item, timestamp)
             if not artifact_id:
                 bounds = item.get("bounds") or {}
                 if bounds.get("width", 0.0) <= 0.001 and bounds.get("height", 0.0) <= 0.001:
@@ -184,6 +185,22 @@ def analyze_trace(
                  f"Preview is {video_duration:.2f}s but narration is {scene.audio_duration_seconds:.2f}s.",
                  video_duration, [])
     return findings
+
+
+def _formula_color_checks(findings, seen, item, timestamp):
+    """A formula part drawn in more than one color: its glyphs were colored by position.
+
+    TrackedScene records such parts (``split_color_parts``). An error, so the
+    scene goes to repair: the viewer sees "52" as a red 5 and a white 2.
+    """
+    for tex in item.get("split_color_parts") or []:
+        object_id = item.get("object_id") or item.get("trace_path") or ""
+        _add(findings, seen, "FORMULA_SPLIT_COLOR", "error",
+             f'The formula part "{tex}" is drawn in more than one color: its characters were '
+             "colored by position, so the color sits on the wrong ones. Build the formula from "
+             "separate strings and color whole parts.",
+             timestamp, [item["artifact_id"]] if item.get("artifact_id") else [],
+             [object_id] if object_id else [])
 
 
 def _sync_finding(findings, seen, event, sync):

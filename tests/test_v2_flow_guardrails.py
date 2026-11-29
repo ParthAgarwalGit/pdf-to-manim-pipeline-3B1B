@@ -872,3 +872,49 @@ def test_hook_rules_ask_for_plain_words_and_check_for_them():
     assert "a technical term, symbol or shorthand a newcomer would not know" in check
     assert "something only a picture would show" in check
     assert "what we are trying to do or find out" in check
+
+
+def test_the_delivered_hook_keeps_its_unresolved_breaks_on_record(tmp_path):
+    # Revise mode: every rewrite still breaks, so the planned hook's break stays.
+    pipeline = _pipeline(tmp_path)
+    squeezed = [SQUEEZED_HOOK, SQUEEZED_HOOK.replace("passing", "good"),
+                SQUEEZED_HOOK.replace("passing", "strong")]
+    planner = _Planner("", flow_problems=[FLOW_PROBLEM], rewrites=squeezed,
+                       rewrite_flow={hook: [SQUEEZE_BREAK, FLOW_PROBLEM] for hook in squeezed})
+    asyncio.run(pipeline._settle_hook(planner, _lesson(JUMPING_HOOK)))
+    assert pipeline._hook_flow_problems == [FLOW_PROBLEM]
+    pipeline.store.close()
+
+    # A rewrite that follows clears the record.
+    pipeline = _pipeline(tmp_path / "clean")
+    asyncio.run(pipeline._settle_hook(_Planner(CHAIN_HOOK, flow_problems=[FLOW_PROBLEM]),
+                                      _lesson(JUMPING_HOOK)))
+    assert pipeline._hook_flow_problems == []
+    pipeline.store.close()
+
+    # Report mode does not rewrite for flow, so what the check found is kept.
+    pipeline = _pipeline(tmp_path / "report", script_review="report")
+    asyncio.run(pipeline._settle_hook(_Planner(CHAIN_HOOK, flow_problems=[FLOW_PROBLEM]),
+                                      _lesson(JUMPING_HOOK)))
+    assert pipeline._hook_flow_problems == [FLOW_PROBLEM]
+    pipeline.store.close()
+
+
+def test_review_flags_mark_a_delivered_video_for_review(tmp_path):
+    from src.pipeline_v2.models import RunResult, RunStatus
+
+    pipeline = _pipeline(tmp_path)
+    result = RunResult(run_id="r", run_directory=str(tmp_path), status=RunStatus.SUCCESS,
+                       final_video_path=str(tmp_path / "final.mp4"), message="Done.")
+    pipeline._flag_for_review(result, "hook_review_needed", "lesson",
+                              ["Opening hook: one break"], "The hook needs a look.")
+    assert result.delivery_status == "needs_review" and result.status == RunStatus.PARTIAL_SUCCESS
+    assert result.delivery_summary == ["Opening hook: one break"]
+    assert result.message == "Done. The hook needs a look."
+    assert len(_events(pipeline, "hook_review_needed")) == 1
+
+    untouched = RunResult(run_id="r", run_directory=str(tmp_path), status=RunStatus.SUCCESS,
+                          final_video_path=str(tmp_path / "final.mp4"))
+    pipeline._flag_for_review(untouched, "hook_review_needed", "lesson", [], "unused")
+    assert untouched.delivery_status is None and untouched.status == RunStatus.SUCCESS
+    pipeline.store.close()

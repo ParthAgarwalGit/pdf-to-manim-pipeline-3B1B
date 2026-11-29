@@ -32,7 +32,7 @@ from .models import NarratedScene, VerificationFinding, VisualContract
 from .static_verifier import V2StaticVerifier
 
 
-VERIFIER_VERSION = "v2-verifier-9-sandbox-sync"
+VERIFIER_VERSION = "v2-verifier-10-split-color"
 
 
 @dataclass

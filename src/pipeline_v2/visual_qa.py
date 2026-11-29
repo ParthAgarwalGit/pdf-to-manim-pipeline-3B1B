@@ -30,7 +30,7 @@ from .models import VerificationFinding
 from .prompt_text import visual_qa_confirm_instructions, visual_qa_instructions
 from .providers import clean_json_text
 
-VISUAL_QA_PROMPT_VERSION = "visual-qa-3-confirm-across-frames"
+VISUAL_QA_PROMPT_VERSION = "visual-qa-4-split-color"
 # A frame every 1.5 s catches anything that stays visible for a beat; long
 # scenes are sampled more sparsely so one request stays a reasonable size.
 VISUAL_QA_INTERVAL_SECONDS = 1.5
@@ -51,6 +51,8 @@ FINDING_CODES = {
     "line_through_text": ("VISUAL_TEXT_OVERLAP", "error"),
     "cut_off": ("VISUAL_CUT_OFF", "error"),
     "pile_up": ("VISUAL_CROWDED", "warning"),
+    # A number or word in two colors: a formula colored by glyph position.
+    "split_color": ("VISUAL_SPLIT_COLOR", "error"),
 }
 UNCONFIRMED_CODE = "VISUAL_UNCONFIRMED"
 # Confirmed defects a viewer would see: they send a scene to repair, and one

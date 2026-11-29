@@ -215,6 +215,64 @@ def _starts_hard_step(scenes: Sequence[LessonScene], index: int) -> bool:
     return scenes[index].role in HARD_ROLES and scenes[index - 1].role not in HARD_ROLES
 
 
+# The fixed wording of the deterministic templates below. A planned lesson's
+# bridges are written by the model; a template in one (kept from an older
+# bridges.json, or by a keyless write) reads scene titles aloud and is never
+# rendered there.
+TEMPLATE_MARKERS = (
+    "Today I want to walk you through",
+    "Keep that picture in mind as we move on.",
+    "That brings us to the end of this lesson. To recap,",
+)
+
+
+def is_template_text(text: str) -> bool:
+    """True when ``text`` is one of the deterministic bridge templates."""
+    flat = " ".join((text or "").split())
+    return any(marker in flat for marker in TEMPLATE_MARKERS)
+
+
+def presenter_problems(
+    records: Sequence[Mapping[str, Any]], planned: Sequence[str], provider_name: str,
+) -> list[str]:
+    """What kept the planned bridges off camera, as sentences for the run summary.
+
+    A bridge the plan chose must end up on camera. One skipped for money
+    (the budget hold should prevent that), one that failed, one pushed past
+    the cap by earlier clips that ran long, and an opening shown as a title
+    card by a real presenter each cost the video an introduction it was
+    planned to have; so does template text that was refused. Bridges the
+    plan itself left out, or whose scene has no video, are not problems here.
+    """
+    chosen = set(planned)
+    problems: list[str] = []
+    for record in records:
+        bridge_id = str(record.get("bridge_id"))
+        status, reason = record.get("status"), record.get("reason")
+        where = (
+            f"before {record['before_scene_id']}" if record.get("before_scene_id") else "at the end"
+        )
+        label = f"{bridge_id} ({record.get('kind')} {where})"
+        if status == "skipped" and reason == "template":
+            problems.append(f"{label} is template text that reads scene titles aloud; not rendered.")
+        elif bridge_id not in chosen:
+            continue
+        elif status == "title card" and provider_name != "title-card":
+            problems.append(
+                f"{label} was shown as a title card instead of the presenter"
+                + (f" ({reason})." if reason else ".")
+            )
+        elif status == "failed":
+            problems.append(f"{label} could not be rendered: {reason}")
+        elif status == "skipped" and reason == "budget":
+            problems.append(f"{label} was planned but the run budget ran out before it.")
+        elif status == "skipped" and reason == "presenter_seconds":
+            problems.append(
+                f"{label} was planned but earlier clips ran long and it no longer fit the cap."
+            )
+    return problems
+
+
 def bridge_priority(bridge: BridgeProposal, lesson: LessonPlan) -> int:
     """Rank of a bridge when the presenter cap cannot fit them all (lower first).
 

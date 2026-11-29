@@ -76,9 +76,11 @@ from .presenter import (
     expected_clip_seconds,
     expected_cost_usd,
     interleave_segments,
+    is_template_text,
     load_bridges,
     merge_proposals,
     presenter_hold_usd,
+    presenter_problems,
     presenter_usd_per_second,
     propose_bridges,
     save_bridges,
@@ -146,6 +148,9 @@ BEAT_FIX_WORD_TOLERANCE = 5
 # the outgoing clip fades out and the incoming one fades in, each this long.
 PRESENTER_FADE_SECONDS = 0.25
 PRESENTER_RENDER_FILE = "presenter/render.json"
+# Defects a viewer would see that mark the run for review when repair could
+# not clear them: confirmed visual defects, and a formula drawn in split colors.
+REVIEW_FINDING_CODES = VISUAL_ERROR_CODES | {"FORMULA_SPLIT_COLOR"}
 # Repairs after the look at the final render finds what the preview look missed.
 FINAL_REPAIRS_PER_SCENE = 2
 
@@ -185,6 +190,11 @@ class PipelineV2:
         # The bridge ids chosen to render, set when the bridges are settled
         # (before any scene spends money) together with the presenter hold.
         self._presenter_plan: Optional[BridgeSelection] = None
+        # Run checks that mark a finished video for review: planned bridges
+        # that did not reach the screen, and hook sentences that still do
+        # not follow after the rewrites.
+        self._presenter_problems: list[str] = []
+        self._hook_flow_problems: list[str] = []
 
     def run(self, input_pdf: str | Path, *, run_dir: Optional[str | Path] = None) -> RunResult:
         input_path = Path(input_pdf).resolve()
@@ -884,6 +894,18 @@ class PipelineV2:
                         result.final_video_path = None
                     result.message = "Final media needs review; inspect delivery_report.json."
             self._flag_visual_defects(result, successful)
+            self._flag_for_review(
+                result, "presenter_review_needed", "presenter",
+                [f"Presenter: {problem}" for problem in self._presenter_problems],
+                f"{len(self._presenter_problems)} planned presenter bridge(s) did not reach the "
+                "screen; inspect presenter/render.json.",
+            )
+            self._flag_for_review(
+                result, "hook_review_needed", "lesson",
+                [f"Opening hook: {problem}" for problem in self._hook_flow_problems],
+                f"The opening hook still has {len(self._hook_flow_problems)} sentence(s) a "
+                "newcomer may not follow after its rewrites.",
+            )
             if self.config.policy == "strict" and any(not item.passed for item in compliance):
                 result.status = RunStatus.FAILED
                 result.final_video_path = None
@@ -1081,6 +1103,17 @@ class PipelineV2:
                     reason="scene_missing",
                 )
                 continue
+            if _refuses_template(bridge, lesson):
+                record.update(status="skipped", reason="template")
+                self.artifacts.event(
+                    "presenter_skipped", stage="presenter", scene_id=bridge.bridge_id,
+                    message=(
+                        f"{bridge.bridge_id} is template text that reads scene titles aloud; "
+                        "a planned lesson's bridges are written for it, so it is not rendered."
+                    ),
+                    reason="template",
+                )
+                continue
             if bridge.kind == "opening" and _speaks_hook(lesson, narration):
                 # A reused storyboard already opens with the hook (the opening
                 # was approved after it was written): never say it twice.
@@ -1158,6 +1191,9 @@ class PipelineV2:
                 clips[bridge.bridge_id] = (bridge, clip)
         held = self.store.presenter_hold_usd
         self.store.set_presenter_hold(0.0)  # the presenter is done with it
+        # Every planned bridge must be on camera; anything else marks the run
+        # for review at the end (the LDA lecture lost all of them silently).
+        self._presenter_problems = presenter_problems(records, plan.chosen, provider.name)
         self.artifacts.write_json(PRESENTER_RENDER_FILE, {
             "provider": provider.name,
             "voice": settings.voice if provider.name == "gemini" else settings.voice_id,
@@ -1165,6 +1201,7 @@ class PipelineV2:
             "presenter_seconds": round(budget.spent_seconds, 3),
             "planned": plan.chosen,
             "held_usd": round(held, 4),
+            "problems": self._presenter_problems,
             "bridges": records,
         })
         return clips
@@ -1187,6 +1224,7 @@ class PipelineV2:
         candidates = [
             bridge for bridge in bridges
             if not (bridge.kind == "opening" and _speaks_hook(lesson, narration))
+            and not _refuses_template(bridge, lesson)
         ]
         plan = select_bridges(
             candidates, lesson,
@@ -1713,6 +1751,9 @@ class PipelineV2:
                 ),
                 problems=flow,
             )
+        # What the check found stays on record: in report mode it is not acted
+        # on, and in revise mode _rewrite_hook replaces it with what is left.
+        self._hook_flow_problems = list(flow)
         if self.config.script_review != "revise":
             flow = []
         if not problems and not flow:
@@ -1754,7 +1795,7 @@ class PipelineV2:
         recheck = getattr(self.config, "script_review", "off") == "revise"
         original = len(hook_problems(lesson.hook, presenter))
         original_key = (flow_breaks, original)
-        best: Optional[tuple[tuple[int, int], str]] = None
+        best: Optional[tuple[tuple[int, int], str, list[str]]] = None
         attempts: list[dict[str, Any]] = []
         current, asked = lesson, list(problems)
         for attempt in range(1, HOOK_REWRITE_ATTEMPTS + 1):
@@ -1788,11 +1829,19 @@ class PipelineV2:
             else:
                 acceptable = flow_breaks > 0 or len(shape) <= original
             if acceptable and (best is None or key <= best[0]):
-                best = (key, hook)
+                best = (key, hook, flow)
             if not remaining:
                 break
             current, asked = candidate, remaining
         kept = best is not None
+        if recheck:
+            # The flow breaks the delivered hook still has, for the run summary.
+            self._hook_flow_problems = (
+                list(best[2]) if kept else list(problems[len(problems) - flow_breaks:])
+                if flow_breaks else []
+            )
+        elif kept:
+            self._hook_flow_problems = []  # a shape-only rewrite was never checked for flow
         self.artifacts.event(
             "hook_rewritten" if kept else "hook_rewrite_rejected", stage="lesson",
             task_id=task_id,
@@ -2484,7 +2533,7 @@ class PipelineV2:
         unresolved = [
             (item.scene_id, finding) for item in successful
             if item.final_video_path and not item.fallback_used
-            for finding in item.findings if finding.code in VISUAL_ERROR_CODES
+            for finding in item.findings if finding.code in REVIEW_FINDING_CODES
         ]
         if not unresolved or not result.final_video_path:
             return
@@ -2508,6 +2557,20 @@ class PipelineV2:
             "visual_review_needed", stage="visual_qa", message=note,
             scenes=sorted({scene_id for scene_id, _ in unresolved}),
         )
+
+    def _flag_for_review(
+        self, result: RunResult, event: str, stage: str, lines: list[str], note: str,
+    ) -> None:
+        """Mark a delivered video for review with ``lines`` in its summary."""
+
+        if not lines or not result.final_video_path:
+            return
+        result.delivery_status = "needs_review"
+        result.delivery_summary.extend(lines)
+        if result.status == RunStatus.SUCCESS:
+            result.status = RunStatus.PARTIAL_SUCCESS
+        result.message = f"{result.message} {note}".strip()
+        self.artifacts.event(event, stage=stage, message=note, problems=lines)
 
     def _previous_code(self, scene_id: str) -> Optional[str]:
         previous = self._previous_scene_results.get(scene_id)
@@ -2698,6 +2761,11 @@ def _clip_from(data: dict[str, Any]) -> PresenterClip:
         synthetic=bool(data["synthetic"]), provider=str(data["provider"]),
         detail=dict(data.get("detail") or {}),
     )
+
+
+def _refuses_template(bridge: BridgeProposal, lesson: LessonPlan) -> bool:
+    """A planned lesson never puts template bridge text on camera."""
+    return bool(lesson.central_question.strip()) and is_template_text(bridge.text)
 
 
 def _presenter_fades(timeline: list[TimelineSegment]) -> list[tuple[float, float]]:

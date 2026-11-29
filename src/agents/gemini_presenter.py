@@ -57,7 +57,6 @@ LEAD_SECONDS, TAIL_SECONDS = 0.15, 0.4
 # and a fixed -35 dB threshold misread a noisy clip as speech to the end.
 CUT_OFF_QUIET_SECONDS = 0.15
 CUT_OFF_RETRY_EXTRA_SECONDS = 2
-_ENVELOPE_WINDOW_SECONDS = 0.02
 DEFAULT_PERSONA = (
     "a friendly fictional university lecturer, a woman in her thirties with short dark hair "
     "and glasses, wearing a navy blazer over a plain gray t-shirt"
@@ -120,35 +119,14 @@ class PresenterClipCutOff(RuntimeError):
 def trailing_quiet_seconds(path: Path) -> Optional[float]:
     """Quiet after the last speech in a clip, or None when no speech is found.
 
-    Speech is anything well above the clip's own noise floor: the level is
-    30 dB under its loud parts (90th percentile of 20 ms windows) but at
-    least 10 dB over its quiet parts (10th percentile), and never more than
-    10 dB under the loud parts, so a clip that is speech throughout (its
-    quiet parts are speech too) still reads as speech to the end.
+    Speech is judged against the clip's own noise floor
+    (``media_probe.speech_edges``), so Omni's not-quite-silent padding is not
+    mistaken for speech running to the end.
     """
-    import numpy as np
+    from src.utils.media_probe import speech_edges
 
-    result = subprocess.run(
-        [get_ffmpeg(), "-v", "error", "-i", str(path), "-vn", "-ac", "1", "-ar", "16000",
-         "-f", "s16le", "-"],
-        capture_output=True, timeout=120, stdin=subprocess.DEVNULL,
-    )
-    if result.returncode != 0:
-        return None
-    samples = np.frombuffer(result.stdout, dtype=np.int16).astype(float)
-    window = int(16000 * _ENVELOPE_WINDOW_SECONDS)
-    count = len(samples) // window
-    if count < 10:
-        return None
-    rms = np.sqrt((samples[: count * window].reshape(count, window) ** 2).mean(axis=1))
-    level = 20 * np.log10(np.maximum(rms, 1.0))
-    speech, floor = np.percentile(level, 90), np.percentile(level, 10)
-    if speech - floor < 10.0:
-        return None  # one steady level throughout: no speech to find the end of
-    loud = np.flatnonzero(level > min(max(speech - 30.0, floor + 10.0), speech - 10.0))
-    if len(loud) == 0:
-        return None
-    return float((count - (loud[-1] + 1)) * _ENVELOPE_WINDOW_SECONDS)
+    edges = speech_edges(str(path))
+    return None if edges is None else edges[1]
 
 
 def speech_cut_off(path: Path) -> bool:

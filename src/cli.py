@@ -116,7 +116,7 @@ def pdf2manim() -> None:
 )
 @click.option(
     "--max-cost", type=click.FloatRange(min=0.01), default=None,
-    help="API budget in dollars [default: 4 for brief, 15 for deep].",
+    help="API budget in dollars [default: 4 for brief, 20 for deep].",
 )
 @click.option(
     "--min-scenes",
