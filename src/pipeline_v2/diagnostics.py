@@ -121,7 +121,10 @@ def analyze_trace(
         last_timestamp_by_beat[beat_id] = timestamp
         for item in objects:
             artifact_id = item.get("artifact_id")
-            _formula_color_checks(findings, seen_keys, item, timestamp)
+            if event != "play_sample":
+                # Only formulas at rest: a colour change that sweeps across a
+                # formula (lag_ratio, Indicate) is two colours mid-animation.
+                _formula_color_checks(findings, seen_keys, item, timestamp)
             if not artifact_id:
                 bounds = item.get("bounds") or {}
                 if bounds.get("width", 0.0) <= 0.001 and bounds.get("height", 0.0) <= 0.001:
