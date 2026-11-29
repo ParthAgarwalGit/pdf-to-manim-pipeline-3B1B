@@ -715,6 +715,52 @@ def test_a_bridge_gets_only_the_retakes_later_bridges_can_spare(harness, two_bri
     assert rows[0]["reserved_usd"] == pytest.approx((first + 3) * OMNI_USD_PER_SECOND)
 
 
+def _long_clips(monkeypatch, harness, seconds=9.0):
+    def fake_speak(self, text, out_path, target_seconds=None):
+        harness.speak.append({"text": text, "voice": self.voice})
+        _talking_clip(Path(out_path), seconds)
+        return str(out_path), seconds
+
+    monkeypatch.setattr(GeminiOmniPresenter, "speak", fake_speak)
+
+
+def test_clips_already_made_are_planned_at_their_real_length(harness, two_bridges, tmp_path, monkeypatch):
+    # Two lectures lost a planned chapter intro on a retry: the plan counted
+    # the clips already made at their estimated length, which ran 13% short.
+    _long_clips(monkeypatch, harness)
+    first = PipelineV2(_config(tmp_path, approve_bridges=True, max_presenter_seconds=30)).run(FIXTURE)
+    assert first.final_video_path, first.message
+    run_dir = Path(first.run_directory)
+    assert len(harness.speak) == 2
+
+    run_json = run_dir / "run.json"
+    payload = json.loads(run_json.read_text(encoding="utf-8"))
+    payload["config"]["max_presenter_seconds"] = 13  # both fit by estimate, not by real length
+    run_json.write_text(json.dumps(payload), encoding="utf-8")
+    again = PipelineV2.resume(run_dir)
+
+    assert again.final_video_path, again.message
+    render = json.loads((run_dir / "presenter" / "render.json").read_text(encoding="utf-8"))
+    assert render["planned"] == ["bridge_001"] and render["problems"] == []
+    assert [bridge["status"] for bridge in render["bridges"]] == ["rendered", "skipped"]
+
+
+def test_a_cap_overrun_leaves_out_the_less_important_bridge(harness, two_bridges, tmp_path, monkeypatch):
+    # Here the transition outranks the opening; it is rendered first, and
+    # when real clips run past the plan the opening is the one left out.
+    _long_clips(monkeypatch, harness)
+    ranks = {"opening": 5, "transition": 0}
+    monkeypatch.setattr("src.pipeline_v2.pipeline.bridge_priority", lambda bridge, lesson: ranks[bridge.kind])
+    result = PipelineV2(_config(tmp_path, approve_bridges=True, max_presenter_seconds=13)).run(FIXTURE)
+
+    assert result.final_video_path, result.message
+    assert [call["text"] for call in harness.speak] == [TRANSITION]
+    render = json.loads((Path(result.run_directory) / "presenter" / "render.json").read_text(encoding="utf-8"))
+    assert [(bridge["bridge_id"], bridge["status"]) for bridge in render["bridges"]] == [
+        ("bridge_001", "title card"), ("bridge_002", "rendered"),
+    ]
+
+
 def test_missing_key_fails_the_run_before_any_paid_call(monkeypatch, tmp_path):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     result = PipelineV2(_config(tmp_path)).run(FIXTURE)
