@@ -112,6 +112,24 @@ def clip_seconds(text: str, target: Optional[float] = None) -> int:
     return int(max(MIN_CLIP_SECONDS, min(MAX_CLIP_SECONDS, math.ceil(needed + CLIP_HEADROOM_SECONDS))))
 
 
+def word_error_rate(reference: str, hypothesis: str) -> float:
+    """Word-level edit distance over the reference length (case/punctuation-blind)."""
+
+    def words(text: str) -> List[str]:
+        return re.findall(r"[a-z0-9']+", (text or "").lower())
+
+    ref, hyp = words(reference), words(hypothesis)
+    if not ref:
+        return 0.0 if not hyp else 1.0
+    previous = list(range(len(hyp) + 1))
+    for i, r in enumerate(ref, 1):
+        current = [i] + [0] * len(hyp)
+        for j, h in enumerate(hyp, 1):
+            current[j] = min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (r != h))
+        previous = current
+    return previous[-1] / len(ref)
+
+
 class PresenterClipCutOff(RuntimeError):
     """Every take of a line ended mid-speech; using one would cut the sentence."""
 
@@ -201,13 +219,6 @@ def trim_to_speech(path: Path) -> None:
         str(trimmed),
     ])
     trimmed.replace(path)
-
-
-def extract_audio(video: str, dest: Path) -> Path:
-    """The clip's speech as a standalone track (AAC, stream copy)."""
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    _ffmpeg(["-i", video, "-vn", "-c:a", "copy", str(dest)])
-    return dest
 
 
 def default_transcriber() -> Optional[Transcriber]:
@@ -339,8 +350,6 @@ class GeminiOmniPresenter:
     def _word_error(self, text: str, clip: Path) -> Optional[float]:
         if self.transcriber is None:
             return None
-        from src.agents.delivery_gate import word_error_rate
-
         try:
             heard = self.transcriber(str(clip))
         except Exception as exc:

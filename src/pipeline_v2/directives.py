@@ -73,7 +73,7 @@ _STOPWORDS = {"the", "a", "an", "of", "for", "analogy", "picture", "metaphor", "
 def interpret_brief(brief: str) -> ProfessorDirectives:
     """Read a free-form brief with the deterministic rules only (never an LLM)."""
 
-    return ProfessorInputInterpreter(use_default_llm=False).interpret_brief(brief)
+    return ProfessorInputInterpreter().interpret_brief(brief)
 
 
 async def interpret_brief_with_router(brief: str, router: Any) -> ProfessorDirectives:
@@ -833,7 +833,6 @@ def check_lesson_directives(
 
 
 _TEX_NAMES = {"MathTex", "Tex"}
-_TEX_CALL = re.compile(r"\b(?:MathTex|Tex)\s*\(([^)]*)\)", re.DOTALL)
 _STRING = re.compile(r"""[rRbBfFuU]{0,2}(['"])(.*?)(?<!\\)\1""", re.DOTALL)
 
 

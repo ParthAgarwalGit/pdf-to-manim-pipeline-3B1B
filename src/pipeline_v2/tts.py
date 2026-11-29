@@ -41,7 +41,6 @@ SCENE_END_PAUSE_SECONDS = 2.0
 TTS_TIMING_VERSION = "tts-v2-6-beats"
 # Gemini TTS returns raw 24 kHz, 16-bit, mono PCM: 48000 bytes per second.
 GEMINI_SAMPLE_RATE = 24000
-GEMINI_PCM_BYTES_PER_SECOND = GEMINI_SAMPLE_RATE * 2
 # The Interactions API is the one Gemini TTS surface that takes delivery
 # style as speech_metadata instead of as text the model would read aloud.
 GEMINI_INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"

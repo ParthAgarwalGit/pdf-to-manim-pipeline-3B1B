@@ -30,14 +30,14 @@ from pathlib import Path
 
 import gradio as gr
 
-# Frontier "brain" is unchanged (gpt-5 / claude via API); this demo only drives
-# the existing pipeline. See docs/amd-deployment.md for the AMD Cloud story.
+# Planning, narration and code generation run on Gemini via API; this demo only
+# drives the pipeline. See docs/amd-deployment.md for the AMD Cloud story.
 INTRO = (
     "# PDF -> animated explainer\n"
-    "Upload a paper (or a few pages) and get a series of short, "
-    "3Blue1Brown-style animated vignettes.\n\n"
+    "Upload lecture notes (or a few pages) and get a narrated, animated explainer: "
+    "a short concept visualizer or an in-depth lecture.\n\n"
     "_Rendering and encoding run on **AMD Developer Cloud**; reasoning uses "
-    "frontier models via API._"
+    "Gemini via API._"
 )
 
 
@@ -46,15 +46,14 @@ def _find_videos(output_dir: Path) -> list[str]:
 
 
 def _pick_primary(videos: list[str]) -> str:
-    """Prefer the final/composed video; fall back to the first scene."""
+    """The run's joined ``final.mp4``; otherwise the first clip found."""
     for v in videos:
-        name = Path(v).name.lower()
-        if "final" in name or "composed" in name:
+        if Path(v).name.lower() == "final.mp4":
             return v
     return videos[0]
 
 
-def convert(pdf_file, depth, audience, quality, skip_tts):
+def convert(pdf_file, mode, audience, quality, skip_tts):
     if not pdf_file:
         return None, "Upload a PDF to begin."
 
@@ -68,7 +67,7 @@ def convert(pdf_file, depth, audience, quality, skip_tts):
     cmd = [
         sys.executable, "-m", "src.cli", "convert", str(src_pdf),
         "--output-dir", str(out_dir),
-        "--depth", depth,
+        "--mode", mode,
         "--audience", audience,
         "--quality", quality,
     ]
@@ -93,20 +92,17 @@ def convert(pdf_file, depth, audience, quality, skip_tts):
 
 
 def build_demo() -> "gr.Blocks":
-    from src.web.professor_app import build_studio
+    from src.pipeline_v2.prompt_text import MODE_LABELS
 
-    with gr.Blocks(title="PDF -> 3Blue1Brown-style video") as demo:
+    with gr.Blocks(title="PDF -> animated explainer") as demo:
         gr.Markdown(INTRO)
-        with gr.Tab("Professor studio"):
-            # Brief -> read-back -> video + delivery report -> feedback -> revision.
-            build_studio(gr)
-        with gr.Tab("Quick convert"):
+        with gr.Tab("Convert"):
             with gr.Row():
                 with gr.Column():
                     pdf = gr.File(label="PDF", file_types=[".pdf"], type="filepath")
-                    depth = gr.Dropdown(
-                        ["introductory", "intermediate", "advanced"],
-                        value="intermediate", label="Depth",
+                    mode = gr.Dropdown(
+                        [(label, key) for key, label in MODE_LABELS.items()],
+                        value="brief", label="Video",
                     )
                     audience = gr.Dropdown(
                         ["high-school", "undergraduate", "graduate"],
@@ -120,7 +116,7 @@ def build_demo() -> "gr.Blocks":
                 with gr.Column():
                     out_video = gr.Video(label="Result")
                     out_log = gr.Textbox(label="Pipeline log", lines=18)
-            btn.click(convert, [pdf, depth, audience, quality, skip_tts], [out_video, out_log])
+            btn.click(convert, [pdf, mode, audience, quality, skip_tts], [out_video, out_log])
     return demo
 
 

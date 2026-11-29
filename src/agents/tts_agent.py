@@ -98,44 +98,6 @@ def _split_for_tts(text: str, max_chars: int = TTS_MAX_CHARS) -> List[str]:
     return chunks
 
 
-class ElevenLabsTTSProvider:
-    """The professor's cloned voice via the ElevenLabs text-to-speech API.
-
-    One voice for the whole video, so presenter bridges and Manim narration
-    sound like the same person. Only constructed after the professor's
-    consent and the vendor's verification are checked (ProfessorProfile).
-    The API key comes from the environment and never reaches an artifact.
-    """
-
-    name = "elevenlabs"
-    URL = "https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
-
-    def __init__(self, api_key: str, voice_id: str, model_id: str = "eleven_multilingual_v2", timeout: int = 120):
-        if not api_key:
-            raise ValueError("ELEVENLABS_API_KEY is required for the professor's voice clone.")
-        self._api_key = api_key
-        self.voice_id = voice_id
-        self.model_id = model_id
-        self.timeout = timeout
-
-    def synthesize(self, text: str) -> bytes:
-        import json as _json
-        import urllib.request
-
-        request = urllib.request.Request(
-            self.URL.format(voice_id=self.voice_id),
-            data=_json.dumps({"text": text, "model_id": self.model_id}).encode("utf-8"),
-            headers={
-                "xi-api-key": self._api_key,
-                "Content-Type": "application/json",
-                "Accept": "audio/mpeg",
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(request, timeout=self.timeout) as response:
-            return response.read()
-
-
 @dataclass
 class TTSInput(AgentInput):
     """Input for Text-to-Speech Agent.
