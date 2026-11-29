@@ -76,7 +76,8 @@ described in words, labelled "AI-generated presenter".
   (or `--approve bridge_003`, `--reject bridge_005`) and then `pdf2manim resume RUN_DIR`.
 - When `--max-presenter-seconds` cannot fit every bridge, the opening, then chapter intros,
   then hard steps render first. Their cost is set aside when the run starts, so the optional
-  visual checks can never spend the presenter's money.
+  visual checks can never spend the presenter's money, and a retake of one clip only spends
+  what the bridges after it do not need.
 - A bridge that cannot be rendered is listed in `presenter/render.json` and marks the run
   for review; an opening that fails becomes a title card read in the narration's voice.
 

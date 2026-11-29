@@ -254,12 +254,18 @@ def test_cost_estimate_matches_clip_rule():
     text = " ".join(f"word{index}" for index in range(30)) + "."
     # 30 words planned at 2.5 words/s need 12 s, plus 1.5 s of headroom, rounded up: one 14 s clip.
     assert omni_clip_seconds(text) == 14
-    expected = 14 * 5792 * 12.00 / 1_000_000 * 1.5
-    assert expected == pytest.approx(1.459584)
+    # Unbudgeted, its one clip may be retaken once with 2 s more (capped at 15 s).
+    expected = (14 + 15) * 5792 * 12.00 / 1_000_000
+    assert expected == pytest.approx(2.015616)
     request = PresenterRequest(bridge_id="bridge_001", text=text, audio_path=None, duration_seconds=0.0)
     assert GeminiPresenter("key").estimated_cost_usd(request) == pytest.approx(expected)
     assert omni_cost_usd(text) == pytest.approx(expected)
     assert OMNI_USD_PER_SECOND == pytest.approx(5792 * 12.00 / 1_000_000)
+    # With a retake budget the reservation is the clip plus exactly that budget.
+    budgeted = PresenterRequest(bridge_id="bridge_001", text=text, audio_path=None,
+                                duration_seconds=0.0, retake_seconds=4.0)
+    assert GeminiPresenter("key").estimated_cost_usd(budgeted) == pytest.approx(18 * OMNI_USD_PER_SECOND)
+    assert omni_cost_usd(text, 0.0) == pytest.approx(14 * OMNI_USD_PER_SECOND)
 
 
 # 4 & 5 ─────────────────────────────────────────────────────────────────────
@@ -506,11 +512,24 @@ def test_presenter_hold_covers_expected_cost_and_one_retake():
 
     hold = presenter.presenter_hold_usd(bridges, omni)
 
-    expected = [omni_cost_usd(text) / presenter.OMNI_RETAKE_ALLOWANCE for text in texts]
-    assert hold == pytest.approx(sum(expected) + max(
-        omni_cost_usd(text) - cost for text, cost in zip(texts, expected)
-    ))
+    # A single take of each (4 s and 14 s clips), plus one retake of the longest clip (15 s).
+    assert [omni_clip_seconds(text) for text in texts] == [4, 14]
+    assert hold == pytest.approx((4 + 14 + 15) * OMNI_USD_PER_SECOND)
     assert presenter.presenter_hold_usd([], omni) == 0.0
+
+
+def test_retakes_only_spend_what_later_bridges_do_not_need():
+    text = " ".join(f"word{index}" for index in range(30)) + "."  # one 14 s clip
+    bridge = BridgeProposal(bridge_id="b", kind="intro", before_scene_id="s", text=text,
+                            estimated_seconds=5.0)
+    omni = SimpleNamespace(name="gemini")
+    single = 14 * OMNI_USD_PER_SECOND
+
+    assert presenter.retake_seconds_within(single + 3 * OMNI_USD_PER_SECOND, bridge, omni) == pytest.approx(3.0)
+    assert presenter.retake_seconds_within(single, bridge, omni) == 0.0
+    assert presenter.retake_seconds_within(single / 2, bridge, omni) == 0.0
+    assert presenter.retake_seconds_within(100.0, bridge, omni) == pytest.approx(15.0)  # one per clip
+    assert presenter.retake_seconds_within(100.0, bridge, SimpleNamespace(name="d-id")) is None
 
 
 # 6 ─────────────────────────────────────────────────────────────────────────
@@ -668,6 +687,32 @@ def test_budget_skip_keeps_hook_spoken(harness, tmp_path, limits, reason):
     render = json.loads((run_dir / "presenter" / "render.json").read_text(encoding="utf-8"))
     assert render["bridges"][0]["status"] == "title card"
     assert _cost_rows(run_dir, "presenter") == []
+
+
+def test_a_bridge_gets_only_the_retakes_later_bridges_can_spare(harness, two_bridges, tmp_path, monkeypatch):
+    # The Continuum Mechanics lecture lost its last planned intro to an
+    # earlier bridge's retake; a retake now only spends what later bridges leave.
+    monkeypatch.setattr("src.pipeline_v2.pipeline.PRESENTER_MAX_BUDGET_SHARE", 1.0)
+    given = []
+
+    def fake_speak(self, text, out_path, target_seconds=None):
+        given.append(self.retake_seconds_left)
+        _talking_clip(Path(out_path), 4.0)
+        return str(out_path), 4.0
+
+    monkeypatch.setattr(GeminiOmniPresenter, "speak", fake_speak)
+    first, second = omni_clip_seconds(HOOK), omni_clip_seconds(TRANSITION)
+    limit = (first + second + 3) * OMNI_USD_PER_SECOND
+
+    result = PipelineV2(_config(tmp_path, approve_bridges=True, max_cost_usd=limit)).run(FIXTURE)
+
+    assert result.final_video_path, result.message
+    run_dir = Path(result.run_directory)
+    render = json.loads((run_dir / "presenter" / "render.json").read_text(encoding="utf-8"))
+    assert [bridge["status"] for bridge in render["bridges"]] == ["rendered", "rendered"]
+    assert given[0] == pytest.approx(3.0)  # all that bridge_002's single take leaves
+    rows = _cost_rows(run_dir, "presenter")
+    assert rows[0]["reserved_usd"] == pytest.approx((first + 3) * OMNI_USD_PER_SECOND)
 
 
 def test_missing_key_fails_the_run_before_any_paid_call(monkeypatch, tmp_path):

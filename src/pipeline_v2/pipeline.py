@@ -83,6 +83,7 @@ from .presenter import (
     presenter_problems,
     presenter_usd_per_second,
     propose_bridges,
+    retake_seconds_within,
     save_bridges,
     select_bridges,
     write_bridges,
@@ -1084,7 +1085,17 @@ class PipelineV2:
         budget = PresenterBudget(self.config.max_presenter_seconds)
         clips: dict[str, tuple[BridgeProposal, PresenterClip]] = {}
         records: list[dict[str, Any]] = []
+        # A single take of every planned bridge still to render: a retake may
+        # only spend what is left beyond it, so it never costs a later bridge.
+        owed = {
+            bridge.bridge_id: expected_cost_usd(bridge, provider)
+            for bridge in bridges
+            if bridge.bridge_id in selected and bridge.approved
+            and (bridge.before_scene_id is None or bridge.before_scene_id in scene_ids)
+            and self.store.successful_task_output(self._presenter_task_id(bridge, settings)) is None
+        }
         for bridge in bridges:
+            owed.pop(bridge.bridge_id, None)
             record: dict[str, Any] = {
                 "bridge_id": bridge.bridge_id, "kind": bridge.kind, "text": bridge.text,
                 "approved": bridge.approved, "before_scene_id": bridge.before_scene_id,
@@ -1150,8 +1161,12 @@ class PipelineV2:
                     reason="presenter_seconds",
                 )
             else:
+                spare = self.store.max_cost_usd - self.store.total_cost() - sum(owed.values())
                 try:
-                    clip = await self._presenter_clip(bridge, provider, settings, run_dir)
+                    clip = await self._presenter_clip(
+                        bridge, provider, settings, run_dir,
+                        retake_seconds=retake_seconds_within(spare, bridge, provider),
+                    )
                     budget.add(clip.duration_seconds)
                     record.update(status="rendered", cost_usd=clip.detail.get("cost_usd", 0.0))
                 except BudgetExceeded as exc:
@@ -1237,9 +1252,7 @@ class PipelineV2:
         pending = [
             bridge for bridge in candidates
             if bridge.bridge_id in chosen
-            and self.store.successful_task_output(
-                f"presenter-{bridge.bridge_id}-{_digest(bridge_fingerprint(bridge, settings))}"
-            ) is None
+            and self.store.successful_task_output(self._presenter_task_id(bridge, settings)) is None
         ]
         hold = presenter_hold_usd(pending, provider)
         self.store.set_presenter_hold(hold)
@@ -1255,27 +1268,33 @@ class PipelineV2:
         )
         return plan
 
+    @staticmethod
+    def _presenter_task_id(bridge: BridgeProposal, settings: PresenterSettings) -> str:
+        # The run store reuses a succeeded task id whatever its inputs, so the
+        # fingerprint is also part of the id and the file name: a changed text
+        # is a new task and a new clip, and an unchanged one is reused.
+        return f"presenter-{bridge.bridge_id}-{_digest(bridge_fingerprint(bridge, settings))}"
+
     async def _presenter_clip(
         self,
         bridge: BridgeProposal,
         provider: Any,
         settings: PresenterSettings,
         run_dir: Path,
+        retake_seconds: Optional[float] = None,
     ) -> PresenterClip:
         """One paid presenter clip, reserved before the call and settled after.
 
         The task input is the bridge's fingerprint: an unchanged bridge is
-        reused on resume or revision, a changed text renders again.
+        reused on resume or revision, a changed text renders again. The
+        reservation covers the clip and the ``retake_seconds`` it may buy.
         """
-        # The run store reuses a succeeded task id whatever its inputs, so the
-        # fingerprint is also part of the id and the file name: a changed text
-        # is a new task and a new clip, and an unchanged one is reused.
         fingerprint = bridge_fingerprint(bridge, settings)
         digest = _digest(fingerprint)
-        task_id = f"presenter-{bridge.bridge_id}-{digest}"
+        task_id = self._presenter_task_id(bridge, settings)
         request = PresenterRequest(
             bridge_id=bridge.bridge_id, text=bridge.text, audio_path=None,
-            duration_seconds=bridge.estimated_seconds,
+            duration_seconds=bridge.estimated_seconds, retake_seconds=retake_seconds,
         )
         output = run_dir / "presenter" / "clips" / f"{bridge.bridge_id}-{digest}.mp4"
         vendor = "google" if provider.name == "gemini" else provider.name

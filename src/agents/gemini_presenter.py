@@ -50,7 +50,6 @@ CHUNK_SECONDS = MAX_CLIP_SECONDS - CLIP_HEADROOM_SECONDS
 MAX_WORD_ERROR = 0.15
 REQUEST_TIMEOUT_MS = 240_000  # a 15 s clip takes ~60 s to generate
 # Silence around the speech in a generated clip is cut down to a breath.
-SILENCE_DB = -35
 LEAD_SECONDS, TAIL_SECONDS = 0.15, 0.4
 # A take whose speech runs to its last frame was cut off mid-word. Measured
 # against the clip's own noise floor: Omni's silence is not digital silence,
@@ -163,27 +162,23 @@ def _ffmpeg(args: List[str]) -> None:
 
 
 def speech_bounds(path: Path) -> Optional[Tuple[float, float, float]]:
-    """(speech start, speech end, clip length) from ffmpeg silencedetect, or None."""
-    from src.utils.media_probe import probe
+    """(speech start, speech end, clip length), or None when no speech is found.
+
+    Speech is judged against the clip's own noise floor
+    (``media_probe.speech_edges``), the measure the cut-off check and the
+    delivery gate use. A fixed -35 dB silence detector stopped at a faint
+    click in a clip's last frames and left 3.2 s of dead air in a lecture.
+    """
+    from src.utils.media_probe import probe, speech_edges
 
     info = probe(str(path))
     duration = float(info.duration) if info and info.duration else 0.0
     if duration <= 0:
         return None
-    result = subprocess.run(
-        [get_ffmpeg(), "-hide_banner", "-nostdin", "-i", str(path),
-         "-af", f"silencedetect=noise={SILENCE_DB}dB:d=0.3", "-f", "null", "-"],
-        capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL,
-    )
-    starts = [float(x) for x in re.findall(r"silence_start: (-?[\d.]+)", result.stderr)]
-    ends = [float(x) for x in re.findall(r"silence_end: ([\d.]+)", result.stderr)]
-    start, end = 0.0, duration
-    if starts and starts[0] <= 0.05 and ends:
-        start = ends[0]  # leading silence
-    if starts and starts[-1] > start:
-        last_end = ends[len(starts) - 1] if len(ends) >= len(starts) else duration
-        if last_end >= duration - 0.05:
-            end = starts[-1]  # trailing silence
+    edges = speech_edges(str(path))
+    if edges is None:
+        return None
+    start, end = edges[0], duration - edges[1]
     if end - start < 0.5:
         return None  # no speech found: leave the clip alone
     return start, end, duration
@@ -265,6 +260,9 @@ class GeminiOmniPresenter:
         # Raw clips by what they say: a revision never pays twice for a line.
         self.cache_dir = Path(cache_dir) if cache_dir else None
         self.clips: List[Dict[str, Any]] = []
+        # Seconds of retakes the caller has paid for (None: one per clip). A
+        # retake that does not fit is not requested and the first take stands.
+        self.retake_seconds_left: Optional[float] = None
 
     def __repr__(self) -> str:  # never show the key
         return f"GeminiOmniPresenter(model={OMNI_MODEL!r})"
@@ -378,6 +376,13 @@ class GeminiOmniPresenter:
         always beats a cut-off one, and if every take is cut off this raises."""
         best: Optional[Tuple[Tuple[bool, float], bytes]] = None
         for attempt in range(2):
+            retake = best is not None  # a retry after a failed request is not one
+            if retake and self.retake_seconds_left is not None:
+                if seconds > self.retake_seconds_left + 1e-9:
+                    logger.warning("No budget left for a %ss presenter retake; keeping the first take.",
+                                   seconds)
+                    break
+                self.retake_seconds_left -= seconds
             try:
                 data = self._request(text, seconds, strict=attempt > 0)
             except Exception as exc:
