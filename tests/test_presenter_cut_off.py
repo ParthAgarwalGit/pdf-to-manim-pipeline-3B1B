@@ -146,6 +146,40 @@ def test_a_cut_off_take_is_redone_with_more_time(tmp_path, takes):
 
 
 @needs_ffmpeg
+def test_a_trimmed_noisy_lead_fades_in_and_does_not_read_as_speech(tmp_path):
+    # A Hydrograph bridge kept 0.15 s of loud room tone before its first word;
+    # joined to a quieter part, the delivery check heard speech on frame one.
+    import subprocess
+
+    from src.agents.gemini_presenter import trim_to_speech
+    from src.utils.ffmpeg_finder import get_ffmpeg
+    from src.utils.media_probe import probe, speech_edges
+
+    rate = 16000
+    noise = 0.02 * np.random.default_rng(1).standard_normal(int(rate * 1.0))
+    t = np.arange(int(rate * 2.0)) / rate
+    speech = 0.3 * np.sin(2 * np.pi * 220 * t) * (0.6 + 0.4 * np.sin(2 * np.pi * 3 * t))
+    signal = np.concatenate([noise, speech, noise])
+    wav = tmp_path / "noisy.wav"
+    with wave.open(str(wav), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        handle.writeframes((np.clip(signal, -1, 1) * 32767).astype(np.int16).tobytes())
+    clip = tmp_path / "noisy.mp4"
+    subprocess.run([
+        get_ffmpeg(), "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=25:duration=4",
+        "-i", str(wav), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(clip),
+    ], check=True, capture_output=True)
+
+    trim_to_speech(clip)
+
+    assert probe(str(clip)).duration == pytest.approx(2.0 + 0.15 + 0.4, abs=0.15)
+    lead, tail = speech_edges(str(clip))
+    assert lead >= 0.04 and tail >= 0.1  # what the delivery check asks of every clip
+
+
+@needs_ffmpeg
 def test_a_retake_needs_the_seconds_it_was_given(tmp_path, takes):
     first = clip_seconds(LINE)
     retake = first + CUT_OFF_RETRY_EXTRA_SECONDS

@@ -74,6 +74,11 @@ DID_MAX_ATTEMPTS = 4
 OMNI_VIDEO_TOKENS_PER_SECOND = 5792
 OMNI_USD_PER_MILLION_TOKENS = 12.00
 OMNI_USD_PER_SECOND = OMNI_VIDEO_TOKENS_PER_SECOND * OMNI_USD_PER_MILLION_TOKENS / 1_000_000
+# The Gemini lecturer's pace with its pauses, for planning the presenter cap.
+# Measured on 13 lecture bridges (Nov 2026): 2.25-3.0 words a second, 2.6 on
+# average. Planning at 2.9 ran 13% short, so the last planned chapter intro
+# no longer fit the cap; 2.5 errs long.
+PLANNED_PRESENTER_WORDS_PER_SECOND = 2.5
 
 # Model-written bridges (planned lessons) are kept only within these bounds.
 BRIDGES_PROMPT_VERSION = "bridges-3-lecture-intros"
@@ -1227,15 +1232,15 @@ def presenter_usd_per_second(provider_name: str) -> float:
 def expected_clip_seconds(bridge: BridgeProposal, provider_name: str) -> float:
     """How long the rendered clip of ``bridge`` will run, for the presenter cap.
 
-    The Gemini lecturer speaks faster than the narration rate the bridge was
-    estimated at (about 2.9 words a second), and each part keeps a breath
-    of quiet at each end; other providers keep the bridge's own estimate.
+    The Gemini lecturer is planned at its measured pace with pauses
+    (PLANNED_PRESENTER_WORDS_PER_SECOND), and each part keeps a breath of
+    quiet at each end; other providers keep the bridge's own estimate.
     """
     if provider_name != "gemini":
         return bridge.estimated_seconds
     omni = _omni()
     return sum(
-        len(chunk.split()) / omni.SPOKEN_WORDS_PER_SECOND + omni.LEAD_SECONDS + omni.TAIL_SECONDS
+        len(chunk.split()) / PLANNED_PRESENTER_WORDS_PER_SECOND + omni.LEAD_SECONDS + omni.TAIL_SECONDS
         for chunk in omni.split_for_clips(bridge.text)
     )
 

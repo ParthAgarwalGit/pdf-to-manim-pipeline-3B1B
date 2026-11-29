@@ -71,6 +71,7 @@ from .presenter import (
     TitleCardPresenter,
     approve_bridges,
     bridge_fingerprint,
+    bridge_priority,
     bridge_scene,
     build_presenter,
     expected_clip_seconds,
@@ -1106,7 +1107,14 @@ class PipelineV2:
             and (bridge.before_scene_id is None or bridge.before_scene_id in scene_ids)
             and self.store.successful_task_output(self._presenter_task_id(bridge, settings)) is None
         }
-        for bridge in bridges:
+        # Most important first, so if real clips run longer than planned the
+        # cap leaves out the least important bridge, not the last in the video
+        # (two lectures lost a chapter intro that way).
+        position = {bridge.bridge_id: index for index, bridge in enumerate(bridges)}
+        by_priority = sorted(
+            bridges, key=lambda bridge: (bridge_priority(bridge, lesson), position[bridge.bridge_id]),
+        )
+        for bridge in by_priority:
             owed.pop(bridge.bridge_id, None)
             record: dict[str, Any] = {
                 "bridge_id": bridge.bridge_id, "kind": bridge.kind, "text": bridge.text,
@@ -1216,6 +1224,8 @@ class PipelineV2:
             if clip is not None:
                 record["seconds"] = round(clip.duration_seconds, 3)
                 clips[bridge.bridge_id] = (bridge, clip)
+        records.sort(key=lambda record: position[record["bridge_id"]])
+        clips = {bridge.bridge_id: clips[bridge.bridge_id] for bridge in bridges if bridge.bridge_id in clips}
         held = self.store.presenter_hold_usd
         self.store.set_presenter_hold(0.0)  # the presenter is done with it
         # Every planned bridge must be on camera; anything else marks the run
@@ -1253,18 +1263,22 @@ class PipelineV2:
             if not (bridge.kind == "opening" and _speaks_hook(lesson, narration))
             and not _refuses_template(bridge, lesson)
         ]
+        # A clip already made (a resume or a retry) is planned at its real length.
+        made: dict[str, float] = {}
+        for bridge in candidates:
+            output = self.store.successful_task_output(self._presenter_task_id(bridge, settings))
+            if isinstance(output, dict) and output.get("duration_seconds"):
+                made[bridge.bridge_id] = float(output["duration_seconds"])
         plan = select_bridges(
             candidates, lesson,
-            seconds_of=lambda bridge: expected_clip_seconds(bridge, provider.name),
+            seconds_of=lambda bridge: made.get(bridge.bridge_id) or expected_clip_seconds(bridge, provider.name),
             max_seconds=self.config.max_presenter_seconds,
             cost_of=lambda bridge: expected_cost_usd(bridge, provider),
             max_usd=PRESENTER_MAX_BUDGET_SHARE * self.config.max_cost_usd,
         )
         chosen = set(plan.chosen)
         pending = [
-            bridge for bridge in candidates
-            if bridge.bridge_id in chosen
-            and self.store.successful_task_output(self._presenter_task_id(bridge, settings)) is None
+            bridge for bridge in candidates if bridge.bridge_id in chosen and bridge.bridge_id not in made
         ]
         hold = presenter_hold_usd(pending, provider)
         self.store.set_presenter_hold(hold)

@@ -51,6 +51,7 @@ MAX_WORD_ERROR = 0.15
 REQUEST_TIMEOUT_MS = 240_000  # a 15 s clip takes ~60 s to generate
 # Silence around the speech in a generated clip is cut down to a breath.
 LEAD_SECONDS, TAIL_SECONDS = 0.15, 0.4
+FADE_IN_SECONDS, FADE_OUT_SECONDS = 0.1, 0.3
 # A take whose speech runs to its last frame was cut off mid-word. Measured
 # against the clip's own noise floor: Omni's silence is not digital silence,
 # and a fixed -35 dB threshold misread a noisy clip as speech to the end.
@@ -198,9 +199,22 @@ def trim_to_speech(path: Path) -> None:
     end = min(duration, speech_end + TAIL_SECONDS)
     if start < 0.1 and duration - end < 0.1:
         return
+    # The kept breath of room tone fades in and out instead of starting and
+    # stopping hard: joined to a quieter part, a noisy lead read as speech on
+    # the first frame to the delivery check. The fades stop short of the speech.
+    fade_in = min(FADE_IN_SECONDS, speech_start - start - 0.02)
+    fade_out = min(FADE_OUT_SECONDS, end - speech_end - 0.05)
+    length = end - start
+    audio = f"[0:a]atrim=start={start:.3f}:end={end:.3f},asetpts=PTS-STARTPTS"
+    if fade_in > 0.01:
+        audio += f",afade=t=in:st=0:d={fade_in:.3f}"
+    if fade_out > 0.01:
+        audio += f",afade=t=out:st={length - fade_out:.3f}:d={fade_out:.3f}"
     trimmed = path.with_name(f"{path.stem}_trimmed{path.suffix}")
     _ffmpeg([
-        "-i", str(path), "-ss", f"{start:.3f}", "-to", f"{end:.3f}",
+        "-i", str(path), "-filter_complex",
+        f"[0:v]trim=start={start:.3f}:end={end:.3f},setpts=PTS-STARTPTS[v];{audio}[a]",
+        "-map", "[v]", "-map", "[a]",
         "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
         str(trimmed),
     ])
