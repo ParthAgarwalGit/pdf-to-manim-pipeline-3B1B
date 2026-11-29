@@ -261,10 +261,10 @@ pdf-to-manim-pipeline/
 
 | Mode | Label | What you get |
 |---|---|---|
-| `brief` (default) | Brief concept visualizer | A short overview of the module: every main concept of the document, shown visually, without full derivations. Each scene takes what its idea needs. Budget $3, up to 12 scenes. |
-| `deep` | In-depth lecture | Up to about 25 minutes teaching the whole document to a new student: every important concept, the intuition behind each result, its derivation step by step, and worked examples of how to use it. Prerequisites get a sentence, not a scene. Budget $15, up to 24 scenes. |
+| `brief` (default) | Brief concept visualizer | A short overview of the module: every main concept of the document, shown visually, without full derivations. Each scene takes what its idea needs. Budget $4, up to 12 scenes, up to 60 s of presenter. |
+| `deep` | In-depth lecture | Up to about 25 minutes teaching the whole document to a new student: every important concept, the intuition behind each result, its derivation step by step, and worked examples of how to use it. Prerequisites get a sentence, not a scene. Budget $20, up to 24 scenes, up to 120 s of presenter. |
 
-`--max-cost` and `--max-scenes` override the mode's defaults.
+`--max-cost`, `--max-scenes` and `--max-presenter-seconds` override the mode's defaults.
 
 ```bash
 pdf2manim convert notes.pdf --mode deep -q high --presenter gemini --approve-bridges

@@ -14,6 +14,8 @@ from src.cli import pdf2manim
 from src.pipeline_v2 import PipelineV2, PipelineV2Config, RunStatus
 from src.pipeline_v2.generation import _lesson_brief
 from src.pipeline_v2.models import (
+    BRIEF_MAX_COST_USD,
+    BRIEF_MAX_PRESENTER_SECONDS,
     DEEP_MAX_COST_USD,
     DEEP_MAX_PRESENTER_SECONDS,
     MAX_V2_SCENES,
@@ -231,3 +233,26 @@ def test_a_deep_dry_run_is_labelled_and_keyed_by_mode(monkeypatch, tmp_path):
     assert json.loads((run_dir / "run.json").read_text())["config"]["mode"] == "deep"
     report = (run_dir / "report.html").read_text(encoding="utf-8")
     assert f"Mode: <strong>{MODE_LABELS['deep']}" in report
+
+
+def test_help_and_setup_quote_the_current_mode_defaults():
+    # The budgets once changed in models.py while SETUP.md still said $3 and
+    # $15 and the help $15: these texts must follow the constants.
+    brief = PipelineV2Config()
+    assert (brief.max_cost_usd, brief.max_presenter_seconds) == (
+        BRIEF_MAX_COST_USD, BRIEF_MAX_PRESENTER_SECONDS,
+    )
+    result = CliRunner().invoke(pdf2manim, ["convert", "--help"], terminal_width=400)
+    assert result.exit_code == 0, result.output
+    help_text = " ".join(result.output.split())
+    assert f"[default: {BRIEF_MAX_COST_USD:g} for brief, {DEEP_MAX_COST_USD:g} for deep]" in help_text
+    assert (f"(default {BRIEF_MAX_PRESENTER_SECONDS:g} for brief, "
+            f"{DEEP_MAX_PRESENTER_SECONDS:g} for deep)") in help_text
+
+    setup = (Path(__file__).resolve().parents[1] / "SETUP.md").read_text(encoding="utf-8")
+    rows = {line.split("|")[1].strip(): line for line in setup.splitlines()
+            if line.startswith("| `brief`") or line.startswith("| `deep`")}
+    assert f"Budget ${BRIEF_MAX_COST_USD:g}," in rows["`brief` (default)"]
+    assert f"up to {BRIEF_MAX_PRESENTER_SECONDS:g} s of presenter" in rows["`brief` (default)"]
+    assert f"Budget ${DEEP_MAX_COST_USD:g}," in rows["`deep`"]
+    assert f"up to {DEEP_MAX_PRESENTER_SECONDS:g} s of presenter" in rows["`deep`"]

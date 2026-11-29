@@ -368,6 +368,11 @@ class SceneResult(BaseModel):
     error: Optional[str] = None
 
 
+# Brief (the default mode) budget and presenter cap. The CLI help and the
+# SETUP.md mode table quote these; tests/test_v2_modes.py keeps them in step.
+BRIEF_MAX_COST_USD = 4.0
+BRIEF_MAX_PRESENTER_SECONDS = 60.0
+
 # In-depth lecture defaults, applied when the caller did not set them.
 # 120 s of presenter lets the opening, every chapter intro and the hard-step
 # intros render; at $15 the 60 s cap left later chapters with none, and $20
@@ -393,7 +398,7 @@ class PipelineV2Config(BaseModel):
     verifier_mode: Literal["enforce", "audit"] = "enforce"
     # Brief default: room for the frame-by-frame visual check and presenter
     # bridges on top of a typical $2.50 brief, so neither is skipped for budget.
-    max_cost_usd: float = Field(default=4.0, gt=0.0)
+    max_cost_usd: float = Field(default=BRIEF_MAX_COST_USD, gt=0.0)
     min_scenes: Optional[int] = Field(default=None, ge=1, le=MAX_V2_SCENES)
     max_scenes: int = Field(default=12, ge=1, le=MAX_V2_SCENES)
     pacing: Literal["standard", "relaxed"] = "standard"
@@ -433,7 +438,7 @@ class PipelineV2Config(BaseModel):
     # presenter/bridges.json; only approved bridges are rendered.
     presenter: Literal["off", "gemini", "d-id"] = "off"
     approve_bridges: bool = False
-    max_presenter_seconds: float = Field(default=60.0, ge=0)
+    max_presenter_seconds: float = Field(default=BRIEF_MAX_PRESENTER_SECONDS, ge=0)
     presenter_persona: str = ""
     presenter_profile: Optional[Path] = None  # d-id: professor profile with consent
     avatar_image_url: Optional[str] = None    # d-id: the avatar image

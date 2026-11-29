@@ -10,7 +10,13 @@ from typing import Optional
 import click
 
 from src.pipeline_v2 import PipelineV2, PipelineV2Config, RunStatus
-from src.pipeline_v2.models import MAX_V2_SCENES
+from src.pipeline_v2.models import (
+    BRIEF_MAX_COST_USD,
+    BRIEF_MAX_PRESENTER_SECONDS,
+    DEEP_MAX_COST_USD,
+    DEEP_MAX_PRESENTER_SECONDS,
+    MAX_V2_SCENES,
+)
 from src.pipeline_v2.prompt_text import DEFAULT_VOICE, MODE_DESCRIPTIONS, MODE_LABELS, MODES
 
 
@@ -116,7 +122,9 @@ def pdf2manim() -> None:
 )
 @click.option(
     "--max-cost", type=click.FloatRange(min=0.01), default=None,
-    help="API budget in dollars [default: 4 for brief, 20 for deep].",
+    # Read from the mode defaults, so the help can never quote an old budget.
+    help=(f"API budget in dollars [default: {BRIEF_MAX_COST_USD:g} for brief, "
+          f"{DEEP_MAX_COST_USD:g} for deep]."),
 )
 @click.option(
     "--min-scenes",
@@ -179,7 +187,8 @@ def pdf2manim() -> None:
 )
 @click.option(
     "--max-presenter-seconds", type=click.FloatRange(min=0), default=None,
-    help=("Cap on presenter video in one run (default 60 for brief, 120 for deep). When not "
+    help=(f"Cap on presenter video in one run (default {BRIEF_MAX_PRESENTER_SECONDS:g} for "
+          f"brief, {DEEP_MAX_PRESENTER_SECONDS:g} for deep). When not "
           "every bridge fits, the opening, then chapter intros, then hard steps render first; "
           "their cost is kept back from visual QA."),
 )
