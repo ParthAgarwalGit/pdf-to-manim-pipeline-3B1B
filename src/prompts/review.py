@@ -17,16 +17,6 @@ PLANNED_CRITERIA_WEIGHTS: Dict[str, float] = {
 }
 REPORTED_ONLY_CRITERION = "source_coverage"
 
-# Defects a vision reviewer may report on rendered stills.
-FRAME_ISSUE_CODES = (
-    "underfilled_frame",
-    "text_overlap",
-    "narration_as_text",
-    "illegible_text",
-    "off_frame",
-    "mismatch",
-)
-
 
 def storyboard_review_prompt(
     plan_summary: Dict[str, Any],
@@ -102,18 +92,3 @@ Return ONLY valid JSON in this shape:
 """
 
 
-def frame_issue_instructions() -> str:
-    """Appended to a vision reviewer's prompt: report visible defects by code."""
-    return (
-        "\nAlso list the visual defects you can see in the stills, using only these codes:\n"
-        "- underfilled_frame: the drawing takes up less than about a third of the frame and "
-        "the rest is empty.\n"
-        "- text_overlap: text overlaps other text or sits on top of a drawing so that either "
-        "is hard to read.\n"
-        "- narration_as_text: a full sentence, title or caption on screen repeats what the "
-        "narrator is saying.\n"
-        "- illegible_text: text is too small or too faint to read.\n"
-        "- off_frame: something is cut off by the edge of the frame.\n"
-        "- mismatch: what is drawn does not show what the narration describes.\n"
-        "Add \"issues\": [\"code\", ...] to your JSON answer; use [] when there are none.\n"
-    )

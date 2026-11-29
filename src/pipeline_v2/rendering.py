@@ -14,7 +14,7 @@ from typing import Optional
 
 from PIL import Image
 
-from src.manim_verifier.pipeline import analyze_keyframes
+from src.utils.frame_analysis import analyze_keyframes
 from src.utils.ffmpeg_finder import get_ffmpeg, get_ffprobe
 from src.utils.render_sandbox import (
     ManimProcess,

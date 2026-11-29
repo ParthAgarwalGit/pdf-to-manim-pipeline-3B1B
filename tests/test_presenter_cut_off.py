@@ -23,8 +23,7 @@ from src.agents.gemini_presenter import (
     trailing_quiet_seconds,
 )
 from src.pipeline_v2.prompt_text import HOOK_MAX_WORDS_PRESENTER
-from tests.test_did_avatar import needs_ffmpeg
-from tests.test_gemini_presenter_and_layout import LINE, _padded_clip
+from tests.media_helpers import LINE, ffmpeg_path, needs_ffmpeg, padded_clip
 
 
 def _speech_wav(path: Path, speech_seconds: float, tail_seconds: float, noise: float = 0.0) -> Path:
@@ -59,15 +58,13 @@ class SequenceOmni:
 
 @pytest.fixture(scope="module")
 def takes(tmp_path_factory):
-    from tests.test_did_avatar import _ffmpeg
-
-    if _ffmpeg() is None:
+    if ffmpeg_path() is None:
         pytest.skip("ffmpeg is not installed")
     folder = tmp_path_factory.mktemp("takes")
     return SimpleNamespace(
         # A quiet lead-in, then speech that runs to the last frame.
-        cut=_padded_clip(folder / "cut.mp4", lead=0.5, speech=1.5, tail=0.0).read_bytes(),
-        whole=_padded_clip(folder / "whole.mp4", lead=0.0, speech=1.6, tail=0.4).read_bytes(),
+        cut=padded_clip(folder / "cut.mp4", lead=0.5, speech=1.5, tail=0.0).read_bytes(),
+        whole=padded_clip(folder / "whole.mp4", lead=0.0, speech=1.6, tail=0.4).read_bytes(),
     )
 
 

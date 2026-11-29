@@ -1,22 +1,10 @@
-"""Raw-Manim preview, visual review, and controlled repair pipeline."""
+"""Static safety checks for generated Manim code (``pipeline_v2.static_verifier`` extends them)."""
 
-from src.manim_verifier.models import (
-    PipelineAttempt,
-    PipelineResult,
-    RepairResult,
-    VerificationIssue,
-    VerificationReport,
-)
-from src.manim_verifier.pipeline import RawManimVerifierPipeline, VerifierConfig
+from src.manim_verifier.models import VerificationIssue, VerificationReport
 from src.manim_verifier.static_verifier import StaticManimVerifier
 
 __all__ = [
-    "PipelineAttempt",
-    "PipelineResult",
-    "RawManimVerifierPipeline",
-    "RepairResult",
     "StaticManimVerifier",
     "VerificationIssue",
     "VerificationReport",
-    "VerifierConfig",
 ]
