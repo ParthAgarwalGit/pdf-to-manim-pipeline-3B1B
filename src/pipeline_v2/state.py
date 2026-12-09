@@ -20,11 +20,30 @@ class BudgetExceeded(RuntimeError):
     pass
 
 
+# Optional polish that may not spend money kept back for the presenter: the
+# frame-by-frame visual check, vision repairs and redesigns. Every caller of
+# these already skips the step on BudgetExceeded instead of pausing the run.
+HOLD_BOUND_STAGES = frozenset({"visual_qa", "vision_repair"})
+HOLD_BOUND_TASK_SUFFIX = "-redesign"
+PRESENTER_STAGE = "presenter"
+
+
+def hold_bound(stage: str, task_id: str) -> bool:
+    """True for calls that may not use money kept back for the presenter."""
+
+    return stage in HOLD_BOUND_STAGES or task_id.endswith(HOLD_BOUND_TASK_SUFFIX)
+
+
 class RunStore:
     def __init__(self, path: Path, max_cost_usd: float):
         self.path = path.resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.max_cost_usd = max_cost_usd
+        # Dollars kept back for the approved presenter bridges, which render
+        # after every scene. Optional polish (hold_bound) may not spend them;
+        # required work and the presenter itself may. Shrinks as presenter
+        # calls are reserved, so it is never counted twice.
+        self.presenter_hold_usd = 0.0
         self._lock = threading.RLock()
         self._connection = sqlite3.connect(str(self.path), check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
@@ -267,9 +286,12 @@ class RunStore:
                 "SELECT COALESCE(SUM(CASE WHEN actual_usd IS NULL THEN reserved_usd ELSE actual_usd END), 0) total FROM api_calls"
             ).fetchone()
             committed = float(row["total"])
-            if committed + amount_usd > self.max_cost_usd + 1e-9:
+            held = self.unspent_presenter_hold() if hold_bound(stage, task_id) else 0.0
+            if committed + held + amount_usd > self.max_cost_usd + 1e-9:
+                kept = f" (${held:.2f} is kept for the presenter)" if held > 0 else ""
                 raise BudgetExceeded(
-                    f"Call would commit ${committed + amount_usd:.4f} against the ${self.max_cost_usd:.2f} run limit."
+                    f"Call would commit ${committed + amount_usd:.4f} against the "
+                    f"${self.max_cost_usd:.2f} run limit{kept}."
                 )
             self._connection.execute(
                 """
@@ -298,6 +320,25 @@ class RunStore:
                 """,
                 (status, actual_usd, input_units, output_units, int(exact), utc_now(), call_id),
             )
+
+    def set_presenter_hold(self, amount_usd: float) -> None:
+        """Keep ``amount_usd`` of the run limit back for presenter clips (0 releases it)."""
+
+        with self._lock:
+            self.presenter_hold_usd = max(0.0, float(amount_usd))
+
+    def unspent_presenter_hold(self) -> float:
+        """The part of the presenter hold that presenter calls have not committed yet."""
+
+        with self._lock:
+            if self.presenter_hold_usd <= 0:
+                return 0.0
+            row = self._connection.execute(
+                "SELECT COALESCE(SUM(CASE WHEN actual_usd IS NULL THEN reserved_usd "
+                "ELSE actual_usd END), 0) total FROM api_calls WHERE stage=?",
+                (PRESENTER_STAGE,),
+            ).fetchone()
+            return max(0.0, self.presenter_hold_usd - float(row["total"]))
 
     def release_call(self, call_id: str, status: str = "SKIPPED") -> None:
         with self._lock, self._connection:

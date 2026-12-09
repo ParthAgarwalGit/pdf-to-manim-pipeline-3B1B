@@ -21,6 +21,9 @@ from PIL import Image, ImageStat
 
 ERROR_WEIGHT = 100
 WARNING_WEIGHT = 3
+# Never drawn: a ValueTracker keeps its value as a point's x coordinate, so an
+# angle of 30 would otherwise read as an object 30 units off screen.
+INVISIBLE_CLASSES = frozenset({"ValueTracker", "ComplexValueTracker"})
 
 
 def issue_score(findings: list[VerificationFinding]) -> int:
@@ -118,6 +121,10 @@ def analyze_trace(
         last_timestamp_by_beat[beat_id] = timestamp
         for item in objects:
             artifact_id = item.get("artifact_id")
+            if event != "play_sample":
+                # Only formulas at rest: a colour change that sweeps across a
+                # formula (lag_ratio, Indicate) is two colours mid-animation.
+                _formula_color_checks(findings, seen_keys, item, timestamp)
             if not artifact_id:
                 bounds = item.get("bounds") or {}
                 if bounds.get("width", 0.0) <= 0.001 and bounds.get("height", 0.0) <= 0.001:
@@ -183,6 +190,22 @@ def analyze_trace(
     return findings
 
 
+def _formula_color_checks(findings, seen, item, timestamp):
+    """A formula part drawn in more than one color: its glyphs were colored by position.
+
+    TrackedScene records such parts (``split_color_parts``). An error, so the
+    scene goes to repair: the viewer sees "52" as a red 5 and a white 2.
+    """
+    for tex in item.get("split_color_parts") or []:
+        object_id = item.get("object_id") or item.get("trace_path") or ""
+        _add(findings, seen, "FORMULA_SPLIT_COLOR", "error",
+             f'The formula part "{tex}" is drawn in more than one color: its characters were '
+             "colored by position, so the color sits on the wrong ones. Build the formula from "
+             "separate strings and color whole parts.",
+             timestamp, [item["artifact_id"]] if item.get("artifact_id") else [],
+             [object_id] if object_id else [])
+
+
 def _sync_finding(findings, seen, event, sync):
     """Report late narration sync recorded by TrackedScene.
 
@@ -209,7 +232,7 @@ def _sync_finding(findings, seen, event, sync):
 
 def _bounds_checks(findings, seen, item, timestamp):
     bounds = item.get("bounds")
-    if not bounds:
+    if not bounds or item.get("class_name") in INVISIBLE_CLASSES:
         return
     artifact_id = item.get("artifact_id")
     text_like = _is_text(item)

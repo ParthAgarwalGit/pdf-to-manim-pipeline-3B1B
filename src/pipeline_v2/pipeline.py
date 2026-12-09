@@ -10,6 +10,8 @@ import platform
 import subprocess
 import sys
 import time
+import uuid
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional, TypeVar
@@ -24,7 +26,7 @@ from .directives import (
 )
 from src.schemas.directives import ProfessorDirectives
 from src.utils.render_sandbox import RenderSandboxConfig
-from .generation import CODE_PROMPT_VERSION, CodeGenerationService
+from .generation import CODE_PROMPT_VERSION, RENDER_FAILURE_PREFIX, CodeGenerationService
 from .instrumentation import deinstrument_scene_code
 from .media import compose_scene, concatenate, inspect_av, source_page_fallback
 from .models import (
@@ -43,6 +45,8 @@ from .models import (
 )
 from .observability import RunArtifacts
 from .planning import (
+    BEAT_FIX_PROMPT_VERSION,
+    HOOK_PROMPT_VERSION,
     NARRATION_PROMPT_VERSION,
     PLANNING_MODEL,
     PLANNING_PROVIDER,
@@ -50,12 +54,54 @@ from .planning import (
     PlanningService,
     apply_audio_timing,
     extract_source,
+    hook_problems,
     validate_grounding,
     validate_visual_contract,
 )
+from .presenter import (
+    BRIDGES_PROMPT_VERSION,
+    PRESENTER_MAX_BUDGET_SHARE,
+    BridgeProposal,
+    BridgeSelection,
+    PresenterBudget,
+    PresenterClip,
+    PresenterRenderError,
+    PresenterRequest,
+    PresenterSettings,
+    TitleCardPresenter,
+    approve_bridges,
+    bridge_fingerprint,
+    bridge_priority,
+    bridge_scene,
+    build_presenter,
+    expected_clip_seconds,
+    expected_cost_usd,
+    interleave_segments,
+    is_template_text,
+    load_bridges,
+    merge_proposals,
+    presenter_hold_usd,
+    presenter_problems,
+    presenter_usd_per_second,
+    propose_bridges,
+    retake_seconds_within,
+    save_bridges,
+    select_bridges,
+    write_bridges,
+)
+from .prompt_text import BEAT_FIX_MAX_EXTRA_WORDS, DEFAULT_VOICE
 from .providers import MissingProviderKey, ProviderRouter, STRUCTURED_OUTPUT_VERSION
-from .rendering import VERIFIER_VERSION, RenderOutcome, TrackedManimRenderer
+from .rendering import VERIFIER_VERSION, RenderOutcome, TrackedManimRenderer, probe_duration
 from .report import write_costs, write_html_report, write_storyboard
+from .script_review import (
+    SCRIPT_REVIEW_PROMPT_VERSION,
+    ScriptReview,
+    locate_flow_breaks,
+    review_script,
+    splice_beats,
+    with_voice_check,
+)
+from .model_config import PRESENTER_MODEL, TEXT_MODEL
 from .revision import (
     FROZEN_PLANNING_FILE,
     RevisionError,
@@ -72,7 +118,15 @@ from .revision import (
     write_revision_state,
 )
 from .state import BudgetExceeded, RunStore
+from .visual_qa import (
+    UNCONFIRMED_CODE,
+    VISUAL_CODES,
+    VISUAL_ERROR_CODES,
+    VISUAL_QA_PROMPT_VERSION,
+    review_frames,
+)
 from .tts import (
+    OPENAI_VOICES,
     RELAXED_SPEECH_RATE,
     SCENE_END_PAUSE_SECONDS,
     SPEECH_RATE,
@@ -85,6 +139,24 @@ from src.utils.fingerprints import lexicon_for
 
 
 T = TypeVar("T")
+# A hook rewrite, then at most two more, each told what the checks of the
+# last one still found (its shape and, in revise mode, its flow).
+HOOK_REWRITE_ATTEMPTS = 3
+# Words a beat fix may add beyond the BEAT_FIX_MAX_EXTRA_WORDS it is asked for:
+# the model counts loosely, but a fix much longer than asked is rejected.
+BEAT_FIX_WORD_TOLERANCE = 5
+
+# A fade through black at every cut between a presenter clip and a Manim scene:
+# the outgoing clip fades out and the incoming one fades in, each this long.
+PRESENTER_FADE_SECONDS = 0.25
+PRESENTER_RENDER_FILE = "presenter/render.json"
+# Defects a viewer would see that mark the run for review when repair could
+# not clear them: confirmed visual defects, and a formula drawn in split colors.
+REVIEW_FINDING_CODES = VISUAL_ERROR_CODES | {"FORMULA_SPLIT_COLOR"}
+# Repairs after the look at the final render finds what the preview look missed.
+FINAL_REPAIRS_PER_SCENE = 2
+# A scene shown at preview resolution because its full-quality render failed twice.
+PREVIEW_RENDER_STATUS = "PREVIEW_RENDER"
 
 
 class PipelineV2:
@@ -115,6 +187,18 @@ class PipelineV2:
         self._revision_previous: dict[str, NarratedScene] = {}
         self._lexicon: dict[str, str] = {}
         self._speech_rates: dict[str, float] = {}
+        # Presenter bridges: built at the start of a run with a presenter, so a
+        # refused configuration fails before any paid call.
+        self.presenter_settings: Optional[PresenterSettings] = None
+        self.presenter_provider: Any = None
+        # The bridge ids chosen to render, set when the bridges are settled
+        # (before any scene spends money) together with the presenter hold.
+        self._presenter_plan: Optional[BridgeSelection] = None
+        # Run checks that mark a finished video for review: planned bridges
+        # that did not reach the screen, and hook sentences that still do
+        # not follow after the rewrites.
+        self._presenter_problems: list[str] = []
+        self._hook_flow_problems: list[str] = []
 
     def run(self, input_pdf: str | Path, *, run_dir: Optional[str | Path] = None) -> RunResult:
         input_path = Path(input_pdf).resolve()
@@ -353,6 +437,8 @@ class PipelineV2:
             concept_plan=(ConceptPlan.model_validate(self.config.concept_plan)
                           if self.config.concept_plan is not None else None),
             target_minutes=self.config.target_minutes,
+            presenter_opens=self.config.presenter != "off",
+            mode=self.config.mode,
         )
         controls = {
             key: value for key, value in {
@@ -370,6 +456,7 @@ class PipelineV2:
             speech_rate=(
                 RELAXED_SPEECH_RATE if self.config.pacing == "relaxed" else SPEECH_RATE
             ),
+            provider=self.config.tts_provider, audience=self.config.audience,
         )
         result = RunResult(run_id=run_id, run_directory=str(run_dir), status=RunStatus.RUNNING)
         revision_state = read_revision_state(run_dir)
@@ -381,6 +468,11 @@ class PipelineV2:
         frozen_plan = load_frozen_planning(run_dir)
 
         try:
+            if self.config.presenter != "off":
+                # Fail fast: a refused presenter configuration (missing key,
+                # consent, image) stops the run before its first paid call.
+                self.presenter_settings = self._presenter_settings(run_dir)
+                self.presenter_provider = build_presenter(self.presenter_settings)
             if self._retry_scene_ids is not None:
                 source = SourceDocument.model_validate_json(
                     (run_dir / "source" / "document.json").read_text(encoding="utf-8")
@@ -433,6 +525,7 @@ class PipelineV2:
                 lesson_data = await self._task(
                     "lesson", "lesson", None,
                     {"source": source.model_dump(mode="json"), "prompt_version": PROMPT_VERSION,
+                     **self._mode_inputs(),
                      "min_scenes": self.config.min_scenes,
                      "max_scenes": self.config.max_scenes,
                      "pacing": self.config.pacing,
@@ -449,10 +542,12 @@ class PipelineV2:
                         for scene in lesson.scenes
                     ]
                 })
+                lesson = await self._settle_hook(planner, lesson)
                 narration_data = await self._task(
                     "narration", "narration", None,
                     {"lesson": lesson.model_dump(mode="json"),
                      "prompt_version": NARRATION_PROMPT_VERSION,
+                     **self._mode_inputs(),
                      "pacing": self.config.pacing,
                      **controls,
                      "structured_output_version": STRUCTURED_OUTPUT_VERSION,
@@ -486,6 +581,21 @@ class PipelineV2:
                 narration, self.directives, planner.omitted_concepts,
             )
             compliance.extend(narration_checks)
+            # Only freshly planned scripts are reviewed: a scene retry or a
+            # professor revision reuses a storyboard that must not be rewritten.
+            if (
+                self.config.script_review != "off"
+                and self._retry_scene_ids is None and frozen_plan is None
+            ):
+                reviewed, replacement_checks = await self._review_script(
+                    router, planner, lesson, narration, source, controls,
+                )
+                if replacement_checks is not None:
+                    narration = reviewed
+                    compliance = [
+                        item for item in compliance
+                        if not any(item is check for check in narration_checks)
+                    ] + replacement_checks
             if controls:
                 self.artifacts.write_json("professor_controls.json", controls)
                 self.artifacts.write_json("compliance.json", [
@@ -495,6 +605,12 @@ class PipelineV2:
                     self.artifacts.write_json("length_budget.json", planner.length_report)
                 if self.config.policy == "strict" and any(not item.passed for item in compliance):
                     raise RuntimeError("Professor directives failed compliance; inspect compliance.json")
+            bridges: list[BridgeProposal] = []
+            if self.presenter_provider is not None:
+                bridges = await self._prepare_bridges(router, lesson, narration, run_dir)
+                narration = self._keep_hook(lesson, narration, bridges)
+                if self._retry_scene_ids is None:
+                    self._refresh_first_scene(narration)
             write_storyboard(self.artifacts, lesson, narration)
             result.total_scenes = len(lesson.scenes)
 
@@ -502,6 +618,11 @@ class PipelineV2:
                 result.status = RunStatus.SUCCESS
                 result.message = "Dry run completed through grounded narration planning."
                 return self._finalize(input_path, result)
+            if self.presenter_provider is not None and self.config.enable_render:
+                # Chosen now, before any scene spends: the presenter renders
+                # last, and its share of the budget is kept back from the
+                # optional visual polish so it can never be left with nothing.
+                self._presenter_plan = self._plan_presenter(bridges, lesson, narration)
 
             scene_dirs = {
                 scene.scene_id: run_dir / "scenes" / scene.scene_id for scene in narration.scenes
@@ -658,18 +779,48 @@ class PipelineV2:
                     video_path=str(path), audio_path=timed.audio_path if timed else None,
                 ))
                 cursor += duration
-            self.artifacts.write_json("timeline.json", [item.model_dump(mode="json") for item in timeline])
-
             strict_failure = self.config.policy == "strict" and result.failed_scenes > 0
+            bridge_clips: dict[str, tuple[BridgeProposal, PresenterClip]] = {}
+            fades: Optional[list[tuple[float, float]]] = None
+            if (
+                self.presenter_provider is not None and self.config.enable_render
+                and ordered_videos and not strict_failure
+            ):
+                bridge_clips = await self._render_bridges(
+                    bridges, audio, lesson, NarrationPlan(scenes=timed_scenes), run_dir,
+                    {segment.scene_id for segment in timeline},
+                )
+                if bridge_clips:
+                    # Each approved clip sits before its scene; no scene is replaced.
+                    timeline = interleave_segments(timeline, bridge_clips)
+                    ordered_videos = [Path(item.video_path) for item in timeline]
+                    cursor = sum(item.duration_seconds for item in timeline)
+                    fades = _presenter_fades(timeline)
+            self.artifacts.write_json("timeline.json", [item.model_dump(mode="json") for item in timeline])
+            # Fades enter the compose inputs only when there are presenter cuts,
+            # so a run without bridges keeps its task hash and its join command.
+            fade_kwargs: dict[str, Any] = {"fades": fades} if fades else {}
+
             if self.config.enable_render and ordered_videos and not strict_failure:
+                compose_inputs = {
+                    "videos": [_file_signature(path) for path in ordered_videos], **fade_kwargs,
+                }
+                # With a presenter the clip list changes as bridges are approved,
+                # edited or rejected, and the store would reuse "final-compose"
+                # regardless; its inputs are part of the id instead.
+                compose_id = (
+                    "final-compose" if self.presenter_provider is None
+                    else f"final-compose-{_digest(compose_inputs)}"
+                )
                 final_path = await self._task(
-                    "final-compose", "composition", None,
-                    {"videos": [_file_signature(path) for path in ordered_videos]},
-                    lambda: asyncio.to_thread(concatenate, ordered_videos, run_dir / "final.mp4"),
+                    compose_id, "composition", None, compose_inputs,
+                    lambda: asyncio.to_thread(
+                        concatenate, ordered_videos, run_dir / "final.mp4", **fade_kwargs,
+                    ),
                     dependencies=[
                         f"compose-{scene.scene_id}" if scene.audio_path else f"render-{scene.scene_id}"
                         for scene in successful
-                    ],
+                    ] + [str(clip.detail.get("task_id")) for _, clip in bridge_clips.values()],
                 )
                 result.final_video_path = str(final_path)
                 av = inspect_av(Path(final_path))
@@ -724,10 +875,14 @@ class PipelineV2:
                     tail_seconds=timed_by_id[item.scene_id].audio_tail_seconds,
                     silent_narration=timed_by_id[item.scene_id].audio_is_placeholder,
                 ) for item in successful if item.final_video_path]
+                if bridge_clips:
+                    # Presenter clips are checked like scenes (streams, length,
+                    # loudness), in the order the final video plays them.
+                    clips = _timeline_clips(clips, timeline, bridge_clips)
                 report = await asyncio.to_thread(
                     run_delivery_gate, clips, Path(result.final_video_path),
                     max_repair_rounds=self.config.max_delivery_repair_rounds,
-                    reconcat=lambda paths: concatenate(paths, run_dir / "final.mp4"),
+                    reconcat=lambda paths: concatenate(paths, run_dir / "final.mp4", **fade_kwargs),
                 )
                 self.artifacts.write_json(
                     "delivery_report.json", report.model_dump(mode="json"),
@@ -742,6 +897,29 @@ class PipelineV2:
                     if self.config.policy == "strict":
                         result.final_video_path = None
                     result.message = "Final media needs review; inspect delivery_report.json."
+            self._flag_visual_defects(result, successful)
+            self._flag_for_review(
+                result, "presenter_review_needed", "presenter",
+                [f"Presenter: {problem}" for problem in self._presenter_problems],
+                f"{len(self._presenter_problems)} planned presenter bridge(s) did not reach the "
+                "screen; inspect presenter/render.json.",
+            )
+            preview_scenes = [
+                scene.scene_id for scene in result.scene_results if scene.status == PREVIEW_RENDER_STATUS
+            ]
+            self._flag_for_review(
+                result, "preview_render_review_needed", "high_render",
+                [f"{scene_id}: the full-quality render failed twice; it is shown at preview resolution."
+                 for scene_id in preview_scenes],
+                f"{len(preview_scenes)} scene(s) use their lower-resolution preview; "
+                "retry them with pdf2manim retry-scenes.",
+            )
+            self._flag_for_review(
+                result, "hook_review_needed", "lesson",
+                [f"Opening hook: {problem}" for problem in self._hook_flow_problems],
+                f"The opening hook still has {len(self._hook_flow_problems)} sentence(s) a "
+                "newcomer may not follow after its rewrites.",
+            )
             if self.config.policy == "strict" and any(not item.passed for item in compliance):
                 result.status = RunStatus.FAILED
                 result.final_video_path = None
@@ -777,6 +955,490 @@ class PipelineV2:
             result.message = str(exc)
             self.artifacts.event("run_failed", message=str(exc), error_type=type(exc).__name__)
         return self._finalize(input_path, result)
+
+    # ── presenter bridges ───────────────────────────────────────────────
+
+    def _presenter_settings(self, run_dir: Path) -> PresenterSettings:
+        # The presenter speaks in the narration's prebuilt Gemini voice; an
+        # OpenAI narration voice has no Gemini twin, so the default is used.
+        voice = DEFAULT_VOICE if self.config.voice in OPENAI_VOICES else self.config.voice
+        return PresenterSettings(
+            provider=self.config.presenter,
+            profile_path=self.config.presenter_profile,
+            avatar_image_url=self.config.avatar_image_url,
+            max_presenter_seconds=self.config.max_presenter_seconds,
+            voice=voice,
+            persona=self.config.presenter_persona,
+            cache_dir=run_dir / "presenter" / "cache",
+        )
+
+    async def _prepare_bridges(
+        self,
+        router: ProviderRouter,
+        lesson: LessonPlan,
+        narration: NarrationPlan,
+        run_dir: Path,
+    ) -> list[BridgeProposal]:
+        """Propose (and, for a planned lesson, write) bridges; merge with the saved ones.
+
+        The proposal is a checkpointed task, so a resume never pays for the
+        written text twice. The saved file keeps the professor's approvals and
+        edits. Retries and revisions reuse the saved bridges as they are.
+        """
+        existing = load_bridges(run_dir)
+        if existing and self._retry_scene_ids is not None:
+            return existing
+        planned = bool(lesson.central_question.strip())
+
+        async def propose() -> list[BridgeProposal]:
+            proposals = propose_bridges(lesson, narration, planned=planned)
+            if planned and proposals:
+                proposals = await write_bridges(router, proposals, lesson, narration)
+            return proposals
+
+        data = await self._task(
+            "bridges", "bridges", None,
+            {"lesson": lesson.model_dump(mode="json"),
+             "narration": narration.model_dump(mode="json"),
+             "planned": planned, "prompt_version": BRIDGES_PROMPT_VERSION,
+             "model": TEXT_MODEL if planned else None},
+            propose,
+            dependencies=["narration"],
+        )
+        proposed = [BridgeProposal.model_validate(item) for item in data]
+        known = {bridge.bridge_id for bridge in existing}
+        merged = merge_proposals(existing, proposed)
+        save_bridges(run_dir, merged)
+        new_ids = [bridge.bridge_id for bridge in merged if bridge.bridge_id not in known]
+        if self.config.approve_bridges and new_ids:
+            # Only new proposals: a bridge the professor rejected stays rejected.
+            merged = approve_bridges(run_dir, new_ids)
+        approved = sum(bridge.approved for bridge in merged)
+        self.artifacts.event(
+            "bridges_proposed", stage="bridges",
+            message=(
+                f"{len(merged)} presenter bridge(s) proposed, {approved} approved; "
+                "approve with `pdf2manim bridges RUN_DIR --approve ...` and resume."
+            ),
+            bridges=len(merged), approved=approved, planned=planned,
+        )
+        return merged
+
+    def _keep_hook(
+        self, lesson: LessonPlan, narration: NarrationPlan, bridges: list[BridgeProposal],
+    ) -> NarrationPlan:
+        """The narration was written for a presenter who says the hook.
+
+        Without an approved opening bridge, the hook becomes the first sentence
+        of the first beat instead, so it is never lost. Idempotent: a reused
+        storyboard that already starts with the hook is left alone.
+        """
+        hook = " ".join((lesson.hook or "").split())
+        if not hook or any(b.kind == "opening" and b.approved for b in bridges):
+            return narration
+        first = narration.scenes[0]
+        beat = first.beats[0]
+        if beat.text.lstrip().startswith(hook):
+            return narration
+        sentence = hook if hook[-1] in ".!?" else f"{hook}."
+        opened = first.model_copy(update={
+            "narration": f"{sentence} {first.narration.lstrip()}",
+            "beats": [beat.model_copy(update={"text": f"{sentence} {beat.text.lstrip()}"}),
+                      *first.beats[1:]],
+        })
+        self.artifacts.event(
+            "hook_moved_to_narration", stage="bridges", scene_id=first.scene_id,
+            message="No approved opening bridge: the hook opens the first scene's narration.",
+        )
+        return narration.model_copy(update={"scenes": [opened, *narration.scenes[1:]]})
+
+    def _refresh_first_scene(self, narration: NarrationPlan) -> None:
+        """Rebuild the first scene when the hook moved in or out of its narration.
+
+        Approving or rejecting the opening after a run changes what the first
+        scene says; its recorded audio (and the visuals timed to it) must not
+        be reused, since the store keeps a succeeded task whatever its inputs.
+        """
+        first = narration.scenes[0]
+        recorded = self.store.successful_task_output(f"tts-{first.scene_id}")
+        if recorded is None:
+            return
+        spoken = [beat.text for beat in NarratedScene.model_validate(recorded).beats]
+        if spoken == [beat.text for beat in first.beats]:
+            return
+        self.store.prepare_scene_revision([first.scene_id], [first.scene_id])
+        self.artifacts.event(
+            "hook_placement_changed", stage="bridges", scene_id=first.scene_id,
+            message="The opening bridge's approval changed; the first scene is narrated and rendered again.",
+        )
+
+    async def _render_bridges(
+        self,
+        bridges: list[BridgeProposal],
+        audio: NarrationAudioService,
+        lesson: LessonPlan,
+        narration: NarrationPlan,
+        run_dir: Path,
+        scene_ids: set[str],
+    ) -> dict[str, tuple[BridgeProposal, PresenterClip]]:
+        """Render the planned bridges one at a time within the presenter-seconds cap.
+
+        Which bridges render was chosen by importance when the bridges were
+        settled (``_plan_presenter``); the rest are skipped, as is one that
+        would still pass the cap or the dollar budget, and the run continues.
+        An approved opening that cannot be rendered becomes a title card over
+        TTS of its text, so the hook is still spoken.
+        """
+        provider = self.presenter_provider
+        settings = self.presenter_settings
+        plan = self._presenter_plan
+        if plan is None:
+            plan = self._plan_presenter(bridges, lesson, narration)
+        selected = set(plan.chosen)
+        budget = PresenterBudget(self.config.max_presenter_seconds)
+        clips: dict[str, tuple[BridgeProposal, PresenterClip]] = {}
+        records: list[dict[str, Any]] = []
+        # A single take of every planned bridge still to render: a retake may
+        # only spend what is left beyond it, so it never costs a later bridge.
+        owed = {
+            bridge.bridge_id: expected_cost_usd(bridge, provider)
+            for bridge in bridges
+            if bridge.bridge_id in selected and bridge.approved
+            and (bridge.before_scene_id is None or bridge.before_scene_id in scene_ids)
+            and self.store.successful_task_output(self._presenter_task_id(bridge, settings)) is None
+        }
+        # Most important first, so if real clips run longer than planned the
+        # cap leaves out the least important bridge, not the last in the video
+        # (two lectures lost a chapter intro that way).
+        position = {bridge.bridge_id: index for index, bridge in enumerate(bridges)}
+        by_priority = sorted(
+            bridges, key=lambda bridge: (bridge_priority(bridge, lesson), position[bridge.bridge_id]),
+        )
+        for bridge in by_priority:
+            owed.pop(bridge.bridge_id, None)
+            record: dict[str, Any] = {
+                "bridge_id": bridge.bridge_id, "kind": bridge.kind, "text": bridge.text,
+                "approved": bridge.approved, "before_scene_id": bridge.before_scene_id,
+                "status": "not approved", "seconds": None, "cost_usd": 0.0, "reason": None,
+            }
+            records.append(record)
+            if not bridge.approved:
+                continue
+            clip: Optional[PresenterClip] = None
+            if bridge.before_scene_id is not None and bridge.before_scene_id not in scene_ids:
+                # Its scene produced no video; the timeline would drop the clip.
+                record.update(status="skipped", reason="scene_missing")
+                self.artifacts.event(
+                    "presenter_skipped", stage="presenter", scene_id=bridge.bridge_id,
+                    message=f"{bridge.before_scene_id} has no video; {bridge.bridge_id} is not rendered.",
+                    reason="scene_missing",
+                )
+                continue
+            if _refuses_template(bridge, lesson):
+                record.update(status="skipped", reason="template")
+                self.artifacts.event(
+                    "presenter_skipped", stage="presenter", scene_id=bridge.bridge_id,
+                    message=(
+                        f"{bridge.bridge_id} is template text that reads scene titles aloud; "
+                        "a planned lesson's bridges are written for it, so it is not rendered."
+                    ),
+                    reason="template",
+                )
+                continue
+            if bridge.kind == "opening" and _speaks_hook(lesson, narration):
+                # A reused storyboard already opens with the hook (the opening
+                # was approved after it was written): never say it twice.
+                record.update(status="skipped", reason="hook_in_narration")
+                self.artifacts.event(
+                    "presenter_skipped", stage="presenter", scene_id=bridge.bridge_id,
+                    message="The narration already opens with the hook; the opening is not rendered.",
+                    reason="hook_in_narration",
+                )
+                continue
+            expected = expected_clip_seconds(bridge, provider.name)
+            if bridge.bridge_id not in selected:
+                reason = plan.left_out.get(bridge.bridge_id, "presenter_seconds")
+                record.update(status="skipped", reason=reason)
+                self.artifacts.event(
+                    "presenter_skipped", stage="presenter", scene_id=bridge.bridge_id,
+                    message=(
+                        f"{bridge.bridge_id} was left out: the opening, chapter intros and hard "
+                        + (f"steps fill the {budget.max_seconds:g}s presenter cap first."
+                           if reason == "presenter_seconds" else
+                           f"steps take the presenter's share of the ${self.config.max_cost_usd:g} "
+                           "run budget first.")
+                    ),
+                    reason=reason,
+                )
+            elif budget.would_exceed(expected):
+                record.update(status="skipped", reason="presenter_seconds")
+                self.artifacts.event(
+                    "presenter_skipped", stage="presenter", scene_id=bridge.bridge_id,
+                    message=(
+                        f"{bridge.bridge_id} ({expected:.1f}s) would pass the "
+                        f"{budget.max_seconds:g}s presenter cap; skipped."
+                    ),
+                    reason="presenter_seconds",
+                )
+            else:
+                spare = self.store.max_cost_usd - self.store.total_cost() - sum(owed.values())
+                try:
+                    clip = await self._presenter_clip(
+                        bridge, provider, settings, run_dir,
+                        retake_seconds=retake_seconds_within(spare, bridge, provider),
+                    )
+                    budget.add(clip.duration_seconds)
+                    record.update(status="rendered", cost_usd=clip.detail.get("cost_usd", 0.0))
+                except BudgetExceeded as exc:
+                    record.update(status="skipped", reason="budget")
+                    self.artifacts.event(
+                        "presenter_skipped", stage="presenter", scene_id=bridge.bridge_id,
+                        message=f"{bridge.bridge_id} does not fit the run budget; skipped. {exc}",
+                        reason="budget",
+                    )
+                except PresenterRenderError as exc:
+                    record.update(status="failed", reason=str(exc))
+                    self.artifacts.event(
+                        "presenter_failed", stage="presenter", scene_id=bridge.bridge_id,
+                        message=f"{bridge.bridge_id} could not be rendered: {exc}",
+                    )
+            if clip is None and bridge.kind == "opening":
+                try:
+                    clip = await self._title_card_bridge(
+                        bridge, audio, lesson, narration, settings, run_dir,
+                    )
+                except BudgetExceeded:
+                    raise
+                except Exception as exc:
+                    record.update(status="failed", reason=f"title card: {exc}")
+                    self.artifacts.event(
+                        "presenter_failed", stage="presenter", scene_id=bridge.bridge_id,
+                        message=f"The opening title card could not be made: {exc}",
+                    )
+                else:
+                    record["status"] = "title card"
+                    self.artifacts.event(
+                        "presenter_title_card", stage="presenter", scene_id=bridge.bridge_id,
+                        message="The opening is shown as a title card over TTS of its text.",
+                    )
+            if clip is not None:
+                record["seconds"] = round(clip.duration_seconds, 3)
+                clips[bridge.bridge_id] = (bridge, clip)
+        records.sort(key=lambda record: position[record["bridge_id"]])
+        clips = {bridge.bridge_id: clips[bridge.bridge_id] for bridge in bridges if bridge.bridge_id in clips}
+        held = self.store.presenter_hold_usd
+        self.store.set_presenter_hold(0.0)  # the presenter is done with it
+        # Every planned bridge must be on camera; anything else marks the run
+        # for review at the end (the LDA lecture lost all of them silently).
+        self._presenter_problems = presenter_problems(records, plan.chosen, provider.name)
+        self.artifacts.write_json(PRESENTER_RENDER_FILE, {
+            "provider": provider.name,
+            "voice": settings.voice if provider.name == "gemini" else settings.voice_id,
+            "max_presenter_seconds": budget.max_seconds,
+            "presenter_seconds": round(budget.spent_seconds, 3),
+            "planned": plan.chosen,
+            "held_usd": round(held, 4),
+            "problems": self._presenter_problems,
+            "bridges": records,
+        })
+        return clips
+
+    def _plan_presenter(
+        self, bridges: list[BridgeProposal], lesson: LessonPlan, narration: NarrationPlan,
+    ) -> BridgeSelection:
+        """Choose the bridges to render and keep their money back.
+
+        The cap goes to the most important bridges (the opening, then chapter
+        intros, then hard steps), not to the first ones in the video, and to
+        at most PRESENTER_MAX_BUDGET_SHARE of the run budget. What the chosen
+        bridges still need is held in the run store: visual QA, repairs and
+        redesigns (which skip a step when money runs out) cannot spend it, so
+        the presenter, which renders after every scene, is never left with
+        nothing. Clips already made (a resume or a retry) need no money.
+        """
+        provider = self.presenter_provider
+        settings = self.presenter_settings
+        candidates = [
+            bridge for bridge in bridges
+            if not (bridge.kind == "opening" and _speaks_hook(lesson, narration))
+            and not _refuses_template(bridge, lesson)
+        ]
+        # A clip already made (a resume or a retry) is planned at its real length.
+        made: dict[str, float] = {}
+        for bridge in candidates:
+            output = self.store.successful_task_output(self._presenter_task_id(bridge, settings))
+            if isinstance(output, dict) and output.get("duration_seconds"):
+                made[bridge.bridge_id] = float(output["duration_seconds"])
+        plan = select_bridges(
+            candidates, lesson,
+            seconds_of=lambda bridge: made.get(bridge.bridge_id) or expected_clip_seconds(bridge, provider.name),
+            max_seconds=self.config.max_presenter_seconds,
+            cost_of=lambda bridge: expected_cost_usd(bridge, provider),
+            max_usd=PRESENTER_MAX_BUDGET_SHARE * self.config.max_cost_usd,
+        )
+        chosen = set(plan.chosen)
+        pending = [
+            bridge for bridge in candidates if bridge.bridge_id in chosen and bridge.bridge_id not in made
+        ]
+        hold = presenter_hold_usd(pending, provider)
+        self.store.set_presenter_hold(hold)
+        approved = sum(bridge.approved for bridge in bridges)
+        self.artifacts.event(
+            "presenter_planned", stage="presenter",
+            message=(
+                f"{len(plan.chosen)} of {approved} approved bridge(s) will render within the "
+                f"{self.config.max_presenter_seconds:g}s presenter cap; ${hold:.2f} of the run "
+                "budget is kept for them."
+            ),
+            planned=plan.chosen, held_usd=round(hold, 4), left_out=plan.left_out,
+        )
+        return plan
+
+    @staticmethod
+    def _presenter_task_id(bridge: BridgeProposal, settings: PresenterSettings) -> str:
+        # The run store reuses a succeeded task id whatever its inputs, so the
+        # fingerprint is also part of the id and the file name: a changed text
+        # is a new task and a new clip, and an unchanged one is reused.
+        return f"presenter-{bridge.bridge_id}-{_digest(bridge_fingerprint(bridge, settings))}"
+
+    async def _presenter_clip(
+        self,
+        bridge: BridgeProposal,
+        provider: Any,
+        settings: PresenterSettings,
+        run_dir: Path,
+        retake_seconds: Optional[float] = None,
+    ) -> PresenterClip:
+        """One paid presenter clip, reserved before the call and settled after.
+
+        The task input is the bridge's fingerprint: an unchanged bridge is
+        reused on resume or revision, a changed text renders again. The
+        reservation covers the clip and the ``retake_seconds`` it may buy.
+        """
+        fingerprint = bridge_fingerprint(bridge, settings)
+        digest = _digest(fingerprint)
+        task_id = self._presenter_task_id(bridge, settings)
+        request = PresenterRequest(
+            bridge_id=bridge.bridge_id, text=bridge.text, audio_path=None,
+            duration_seconds=bridge.estimated_seconds, retake_seconds=retake_seconds,
+        )
+        output = run_dir / "presenter" / "clips" / f"{bridge.bridge_id}-{digest}.mp4"
+        vendor = "google" if provider.name == "gemini" else provider.name
+        model = PRESENTER_MODEL if provider.name == "gemini" else provider.name
+
+        async def operation() -> dict[str, Any]:
+            estimate = float(provider.estimated_cost_usd(request))
+            call_id = None
+            if estimate > 0:
+                call_id = f"presenter-{uuid.uuid4().hex[:12]}"
+                # Raises BudgetExceeded before anything is requested.
+                self.store.reserve_call(
+                    call_id, task_id=task_id, scene_id=bridge.bridge_id, stage="presenter",
+                    provider=vendor, model=model, amount_usd=estimate,
+                )
+                self.artifacts.event(
+                    "api_call_started", stage="presenter", scene_id=bridge.bridge_id,
+                    task_id=task_id, provider=vendor, model=model, call_id=call_id,
+                    reserved_usd=estimate,
+                )
+            try:
+                clip = await asyncio.to_thread(provider.render, request, output)
+            except BaseException as exc:
+                if call_id is not None:
+                    # The vendor may have billed a failed take: keep the reservation.
+                    self.store.settle_call(
+                        call_id, actual_usd=estimate, input_units=0, output_units=0,
+                        exact=False, status="FAILED_UNCERTAIN",
+                    )
+                    self.artifacts.event(
+                        "api_call_failed", stage="presenter", scene_id=bridge.bridge_id,
+                        task_id=task_id, provider=vendor, model=model, call_id=call_id,
+                        message=str(exc),
+                    )
+                raise
+            actual = 0.0
+            if call_id is not None and not clip.detail.get("cached"):
+                # Omni bills the requested length of every take it generated;
+                # a provider that does not say so is billed for the clip.
+                billed = float(clip.detail.get("billed_seconds") or clip.duration_seconds)
+                actual = round(billed * presenter_usd_per_second(provider.name), 6)
+            if call_id is not None:
+                self.store.settle_call(
+                    call_id, actual_usd=actual, input_units=0,
+                    output_units=round(clip.duration_seconds), exact=False,
+                )
+                self.artifacts.event(
+                    "api_call_finished", stage="presenter", scene_id=bridge.bridge_id,
+                    task_id=task_id, provider=vendor, model=model, call_id=call_id,
+                    actual_usd=actual, clip_seconds=round(clip.duration_seconds, 3),
+                )
+            clip.detail.update(task_id=task_id, cost_usd=actual)
+            return _clip_payload(clip)
+
+        data = await self._task(
+            task_id, "presenter", bridge.bridge_id, {"bridge": fingerprint}, operation,
+            dependencies=["bridges"],
+        )
+        return _clip_from(data)
+
+    async def _title_card_bridge(
+        self,
+        bridge: BridgeProposal,
+        audio: NarrationAudioService,
+        lesson: LessonPlan,
+        narration: NarrationPlan,
+        settings: PresenterSettings,
+        run_dir: Path,
+    ) -> PresenterClip:
+        """The opening as a title card over TTS of its text, in the narration's voice."""
+        fingerprint = bridge_fingerprint(bridge, settings)
+        bridge_dir = run_dir / "presenter" / f"{bridge.bridge_id}-{_digest(fingerprint)}"
+        audio_path: Optional[str] = None
+        seconds = bridge.estimated_seconds
+        silent = True
+        tts_id = None
+        if self.config.enable_tts:
+            scene = bridge_scene(bridge, lesson, narration)
+            tts_inputs = {
+                "narration": scene.model_dump(mode="json"), "voice": self.config.voice,
+                "stage_version": TTS_TIMING_VERSION, "quality": self.config.quality,
+            }
+            tts_id = f"tts-{bridge.bridge_id}-{_digest(tts_inputs)}"
+            async with self._tts_limit:
+                timed_data = await self._task(
+                    tts_id, "tts", bridge.bridge_id, tts_inputs,
+                    lambda: audio.generate(scene, bridge_dir),
+                    dependencies=["bridges"],
+                )
+            timed = NarratedScene.model_validate(timed_data)
+            audio_path = timed.audio_path
+            seconds = timed.audio_duration_seconds or seconds
+            silent = timed.audio_is_placeholder
+        card = TitleCardPresenter(settings.width, settings.height, settings.fps)
+        request = PresenterRequest(
+            bridge_id=bridge.bridge_id, text=bridge.text,
+            audio_path=Path(audio_path) if audio_path else None, duration_seconds=seconds,
+        )
+        card_inputs = {
+            "bridge": fingerprint, "card": True,
+            "audio": _file_signature(Path(audio_path)) if audio_path else None,
+            "seconds": round(seconds, 3),
+        }
+        digest = _digest(card_inputs)
+        output = run_dir / "presenter" / "clips" / f"{bridge.bridge_id}-card-{digest}.mp4"
+        task_id = f"presenter-card-{bridge.bridge_id}-{digest}"
+
+        def render() -> dict[str, Any]:
+            clip = card.render(request, output)
+            clip.detail.update(task_id=task_id, cost_usd=0.0, silent_narration=silent)
+            return _clip_payload(clip)
+
+        data = await self._task(
+            task_id, "presenter", bridge.bridge_id, card_inputs,
+            lambda: asyncio.to_thread(render),
+            dependencies=[tts_id] if tts_id else ["bridges"],
+        )
+        return _clip_from(data)
 
     async def _tts_task(
         self,
@@ -821,6 +1483,442 @@ class PipelineV2:
                 f"tts-{scene.scene_id}", "tts", scene.scene_id, payload, operation,
                 dependencies=["narration"],
             )
+
+    def _mode_inputs(self) -> dict[str, str]:
+        """The video mode, for task inputs and calls that depend on it.
+
+        Empty for the brief visualizer, so its task hashes and calls are the
+        same as before modes existed.
+        """
+
+        return {"mode": "deep"} if getattr(self.config, "mode", "brief") == "deep" else {}
+
+    async def _review_script(
+        self,
+        router: ProviderRouter,
+        planner: PlanningService,
+        lesson: LessonPlan,
+        narration: NarrationPlan,
+        source: SourceDocument,
+        controls: dict[str, Any],
+    ) -> tuple[NarrationPlan, Optional[list]]:
+        """Review the planned script before TTS; in revise mode fix a failing one once.
+
+        A script that fails on sentences that do not follow has only the beats
+        holding them rewritten (_fix_flow_breaks); one that fails with no such
+        sentence is rewritten whole. The new script is reviewed once and kept
+        only if it passes or scores higher than the original.
+
+        Returns the narration to use and, when a fixed or rewritten script
+        replaced the original, its narration-directive checks (otherwise
+        ``None``). The hook was settled before the narration was written, so a
+        hook sentence the review flags is reported, never rewritten here: a new
+        hook now could no longer match the narration that follows it.
+        """
+
+        async def review(
+            candidate: NarrationPlan, attempt: int, dependencies: list[str],
+        ) -> Optional[ScriptReview]:
+            data = await self._task(
+                f"script-review-{attempt}", "script_review", None,
+                {"narration": candidate.model_dump(mode="json"),
+                 "lesson": lesson.model_dump(mode="json"), "attempt": attempt,
+                 "model": TEXT_MODEL, "prompt_version": SCRIPT_REVIEW_PROMPT_VERSION,
+                 **self._mode_inputs()},
+                lambda: review_script(
+                    router, lesson, candidate, source, attempt=attempt, **self._mode_inputs(),
+                ),
+                dependencies=dependencies,
+            )
+            if not data:
+                return None
+            # Sentences that sound written rather than spoken fail the script too,
+            # and go to the targeted beat fix like the reviewer's flow breaks.
+            return with_voice_check(ScriptReview.model_validate(data), candidate)
+
+        first = await review(narration, 1, ["narration"])
+        if first is None:
+            return narration, None
+        if first.hook_breaks():
+            self.artifacts.event(
+                "hook_flow_reported", stage="script_review",
+                message="The script review flagged hook sentences; the hook was settled earlier.",
+                breaks=first.hook_breaks(),
+            )
+        attempts = [first]
+        kept: tuple[NarrationPlan, Optional[list]] = (narration, None)
+        fix: Optional[str] = None  # how a replacement script was made: "beats" or "rewrite"
+        if self.config.script_review == "revise" and not first.passed:
+            # A reviewer that failed the script on its own merits without pointing
+            # at sentences gets the whole rewrite (its suggestions include the
+            # voice check's); otherwise only the flagged beats are fixed.
+            whole_rewrite = (
+                first.reviewer_passed is False and not first.reviewer_breaks()
+                and bool(first.improvement_suggestions)
+            )
+            if first.scene_breaks() and not whole_rewrite:
+                fix = "beats"
+                patched, fix_tasks = await self._fix_flow_breaks(
+                    planner, lesson, narration, source, first.scene_breaks(),
+                )
+                if patched is not None:
+                    patched, patched_checks = enforce_narration_directives(
+                        patched, self.directives, planner.omitted_concepts,
+                    )
+                    recheck = await review(patched, 2, fix_tasks)
+                    if recheck is not None:
+                        attempts.append(recheck)
+                        # first.passed is False, so this keeps a fix that passes or scores higher.
+                        if (recheck.passed, recheck.overall_score) > (
+                            first.passed, first.overall_score,
+                        ):
+                            kept = (patched, patched_checks)
+            elif not first.improvement_suggestions:
+                self.artifacts.event(
+                    "script_review_rewrite_skipped", stage="script_review",
+                    message="The review failed without improvement suggestions; kept the script.",
+                    score=first.overall_score,
+                )
+            else:
+                fix = "rewrite"
+                planner_state = (
+                    planner.length_budget, planner.length_report, planner.compliance_checks,
+                )
+                second: Optional[ScriptReview] = None
+                try:
+                    revised_data = await self._task(
+                        "narration-revised", "narration", None,
+                        {"lesson": lesson.model_dump(mode="json"),
+                         "review_feedback": first.improvement_suggestions,
+                         "prompt_version": NARRATION_PROMPT_VERSION,
+                     **self._mode_inputs(),
+                         "pacing": self.config.pacing,
+                         **controls,
+                         "structured_output_version": STRUCTURED_OUTPUT_VERSION,
+                         "provider": PLANNING_PROVIDER, "model": PLANNING_MODEL},
+                        lambda: planner.narration(
+                            lesson, source, review_feedback=first.improvement_suggestions,
+                        ),
+                        dependencies=["script-review-1"],
+                    )
+                    revised = NarrationPlan.model_validate(revised_data)
+                    grounding_errors = validate_grounding(lesson, revised, source)
+                    if grounding_errors:
+                        self.artifacts.event(
+                            "script_review_rewrite_rejected", stage="script_review",
+                            message="; ".join(grounding_errors),
+                        )
+                    else:
+                        revised, revised_checks = enforce_narration_directives(
+                            revised, self.directives, planner.omitted_concepts,
+                        )
+                        second = await review(revised, 2, ["narration-revised"])
+                except BudgetExceeded:
+                    raise
+                except Exception as exc:
+                    self.artifacts.event(
+                        "script_review_rewrite_rejected", stage="script_review",
+                        message=f"The rewrite failed; kept the reviewed script: {exc}",
+                    )
+                if second is not None:
+                    attempts.append(second)
+                # A rewrite that passes beats one that does not; then the higher score wins.
+                if second is not None and (
+                    (second.passed, second.overall_score) > (first.passed, first.overall_score)
+                ):
+                    kept = (revised, revised_checks)
+                else:
+                    (planner.length_budget, planner.length_report,
+                     planner.compliance_checks) = planner_state
+        final = attempts[-1] if kept[1] is not None else first
+        self.artifacts.write_json(
+            "script_review.json", [item.model_dump(mode="json") for item in attempts],
+        )
+        self.artifacts.event(
+            "script_reviewed", stage="script_review",
+            message=(
+                f"Script review scored {final.overall_score:.2f}/10 "
+                f"({'passed' if final.passed else 'below the pass mark'}) after "
+                f"{len(attempts)} review(s); "
+                + (("the fixed script was kept." if fix == "beats"
+                    else "the rewritten script was kept.") if kept[1] is not None
+                   else "the original script was kept.")
+            ),
+            score=final.overall_score, passed=final.passed, attempts=len(attempts),
+            rewritten=kept[1] is not None, fix=fix,
+        )
+        return kept
+
+    async def _fix_flow_breaks(
+        self,
+        planner: PlanningService,
+        lesson: LessonPlan,
+        narration: NarrationPlan,
+        source: SourceDocument,
+        breaks: list[dict[str, str]],
+    ) -> tuple[Optional[NarrationPlan], list[str]]:
+        """Rewrite only the beats holding the review's flow breaks, into a copy of the narration.
+
+        Each beat is asked for once, with every break it holds, and keeps its
+        id and cited facts. A fix that is empty, unchanged or longer than the
+        allowance is dropped and its beat keeps its text. A beat that opens with
+        the hook is never rewritten: the hook was settled before the narration.
+        Returns the fixed narration (``None`` when no beat changed) and the fix
+        task ids, which the re-review depends on.
+        """
+
+        placed, unplaced = locate_flow_breaks(narration, breaks)
+        if unplaced:
+            self.artifacts.event(
+                "flow_breaks_unplaced", stage="script_review",
+                message=f"{len(unplaced)} flagged sentence(s) are in no beat; left as they are.",
+                breaks=unplaced,
+            )
+        first_scene = narration.scenes[0]
+        hook_beat = (
+            (first_scene.scene_id, first_scene.beats[0].beat_id)
+            if _speaks_hook(lesson, narration) else None
+        )
+        facts = {fact.fact_id: fact.text for fact in source.facts}
+        positions = {scene.scene_id: index for index, scene in enumerate(narration.scenes)}
+        texts: dict[tuple[str, str], str] = {}
+        task_ids: list[str] = []
+        fixes: list[dict[str, Any]] = []
+        for (scene_id, beat_id), items in placed.items():
+            if (scene_id, beat_id) == hook_beat:
+                self.artifacts.event(
+                    "beat_fix_skipped", stage="script_review", scene_id=scene_id,
+                    message=f"{beat_id} opens with the settled hook; it is not rewritten.",
+                    breaks=items,
+                )
+                continue
+            index = positions[scene_id]
+            scene = narration.scenes[index]
+            beat = next(item for item in scene.beats if item.beat_id == beat_id)
+            previous = narration.scenes[index - 1].beats[-1].text if index else None
+            problems = [
+                f'The sentence "{item["sentence"]}" does not follow: {item["problem"]}'
+                for item in items
+            ]
+            inputs = {
+                "scene": scene.model_dump(mode="json"), "beat_id": beat_id,
+                "previous_beat": previous, "problems": problems,
+                "facts": {
+                    fact_id: facts[fact_id] for fact_id in beat.source_fact_ids
+                    if fact_id in facts
+                },
+                "prompt_version": BEAT_FIX_PROMPT_VERSION,
+                "structured_output_version": STRUCTURED_OUTPUT_VERSION,
+                "provider": PLANNING_PROVIDER, "model": PLANNING_MODEL,
+            }
+            task_id = f"beat-fix-{beat_id}-{_digest(inputs)}"
+
+            async def operation(
+                scene: NarratedScene = scene, beat_id: str = beat_id,
+                previous: Optional[str] = previous, problems: list[str] = problems,
+            ) -> dict[str, str]:
+                return {"text": await planner.fix_beat(scene, beat_id, previous, problems, source)}
+
+            try:
+                data = await self._task(
+                    task_id, "narration", scene_id, inputs, operation,
+                    dependencies=["script-review-1"],
+                )
+            except BudgetExceeded:
+                raise
+            except Exception as exc:
+                self.artifacts.event(
+                    "beat_fix_rejected", stage="script_review", scene_id=scene_id,
+                    message=f"The fix of {beat_id} failed; it keeps its text: {exc}",
+                )
+                continue
+            text = " ".join(str(data.get("text") or "").split())
+            reason = _beat_fix_problem(beat.text, text)
+            if reason:
+                self.artifacts.event(
+                    "beat_fix_rejected", stage="script_review", scene_id=scene_id,
+                    message=f"The fix of {beat_id} was dropped: {reason}.",
+                    before=beat.text, after=text,
+                )
+                continue
+            texts[(scene_id, beat_id)] = text
+            task_ids.append(task_id)
+            fixes.append({
+                "scene_id": scene_id, "beat_id": beat_id, "problems": problems,
+                "before": beat.text, "after": text,
+            })
+        if not texts:
+            self.artifacts.event(
+                "script_review_fix_skipped", stage="script_review",
+                message="No flagged beat could be fixed; kept the reviewed script.",
+            )
+            return None, []
+        self.artifacts.event(
+            "flow_breaks_fixed", stage="script_review",
+            message=f"Rewrote {len(texts)} beat(s) holding sentences that did not follow.",
+            fixes=fixes,
+        )
+        return splice_beats(narration, texts), task_ids
+
+    async def _settle_hook(self, planner: PlanningService, lesson: LessonPlan) -> LessonPlan:
+        """Check the planned hook before any narration is written; rewrite it once if needed.
+
+        The checkable shape (length, one closing question, no dashes, a chain
+        of sentences) is always enforced. Whether each sentence follows is
+        checked by a model when the script review is on; in report mode those
+        findings are logged and the hook is kept.
+        """
+
+        if not (lesson.hook or "").strip():
+            return lesson
+        problems = hook_problems(lesson.hook, planner.presenter_opens)
+        flow: list[str] = []
+        if self.config.script_review != "off":
+            async def check() -> dict[str, list[str]]:
+                return {"problems": await planner.check_hook(lesson)}
+
+            data = await self._task(
+                "hook-check", "lesson", None,
+                {"hook": lesson.hook, "central_question": lesson.central_question,
+                 "running_example": lesson.running_example.model_dump(mode="json"),
+                 "prompt_version": HOOK_PROMPT_VERSION,
+                 "structured_output_version": STRUCTURED_OUTPUT_VERSION,
+                 "provider": PLANNING_PROVIDER, "model": PLANNING_MODEL},
+                check,
+                dependencies=["lesson"],
+            )
+            flow = [str(item) for item in data.get("problems") or []]
+            self.artifacts.event(
+                "hook_checked", stage="lesson", task_id="hook-check",
+                message=(
+                    f"{len(flow)} hook sentence(s) do not follow."
+                    if flow else "Every hook sentence follows from the one before."
+                ),
+                problems=flow,
+            )
+        # What the check found stays on record: in report mode it is not acted
+        # on, and in revise mode _rewrite_hook replaces it with what is left.
+        self._hook_flow_problems = list(flow)
+        if self.config.script_review != "revise":
+            flow = []
+        if not problems and not flow:
+            return lesson
+        return await self._rewrite_hook(
+            planner, lesson, problems + flow, "hook-rewrite", flow_breaks=len(flow),
+        )
+
+    async def _rewrite_hook(
+        self,
+        planner: PlanningService,
+        lesson: LessonPlan,
+        problems: list[str],
+        task_id: str,
+        *,
+        flow_breaks: int = 0,
+    ) -> LessonPlan:
+        """Rewrite the hook to fix ``problems``; again while the rewrite still has problems.
+
+        A hook is never trimmed to fit: cutting sentences out of a chain of
+        reasoning is what makes it stop following, so it is rewritten whole.
+        Every rewrite gets the shape checks and, when the script review is
+        "revise", the same sentence-by-sentence flow check as the planned hook.
+        Rewrites used to ship unchecked, and squeezing a long hook under the
+        word limit is exactly what broke them ("Splitting the group centers
+        seems obvious ... Why should spread tilt the line?"). The next request
+        lists what is still wrong. ``flow_breaks``: how many of ``problems``
+        are flow breaks of the planned hook.
+
+        With the flow check, candidates rank by flow breaks first and shape
+        problems second (a hook that makes sense beats a short one that does
+        not), and a rewrite replaces the planned hook only if it ranks better,
+        or equal when the planned hook did not follow. Without it, a rewrite
+        must not fail more shape checks than the planned hook, unless the
+        planned hook did not follow.
+        """
+
+        presenter = planner.presenter_opens
+        recheck = getattr(self.config, "script_review", "off") == "revise"
+        original = len(hook_problems(lesson.hook, presenter))
+        original_key = (flow_breaks, original)
+        best: Optional[tuple[tuple[int, int], str, list[str]]] = None
+        attempts: list[dict[str, Any]] = []
+        current, asked = lesson, list(problems)
+        for attempt in range(1, HOOK_REWRITE_ATTEMPTS + 1):
+            attempt_id = task_id if attempt == 1 else f"{task_id}-{attempt}"
+
+            async def operation(plan: LessonPlan = current, todo: list[str] = asked) -> dict[str, str]:
+                return {"hook": await planner.rewrite_hook(plan, todo)}
+
+            data = await self._task(
+                attempt_id, "lesson", None,
+                {"lesson": current.model_dump(mode="json"), "problems": asked,
+                 "presenter_opens": presenter,
+                 "prompt_version": HOOK_PROMPT_VERSION,
+                 "structured_output_version": STRUCTURED_OUTPUT_VERSION,
+                 "provider": PLANNING_PROVIDER, "model": PLANNING_MODEL},
+                operation,
+                dependencies=["lesson"],
+            )
+            hook = " ".join(str(data.get("hook") or "").split())
+            if not hook or hook == current.hook:
+                attempts.append({"hook": hook, "problems": None})
+                break
+            candidate = lesson.model_copy(update={"hook": hook})
+            shape = hook_problems(hook, presenter)
+            flow = await self._recheck_hook(planner, candidate, attempt_id) if recheck else []
+            remaining = shape + flow
+            attempts.append({"hook": hook, "problems": remaining})
+            key = (len(flow), len(shape))
+            if recheck:
+                acceptable = key < original_key or (key == original_key and flow_breaks > 0)
+            else:
+                acceptable = flow_breaks > 0 or len(shape) <= original
+            if acceptable and (best is None or key <= best[0]):
+                best = (key, hook, flow)
+            if not remaining:
+                break
+            current, asked = candidate, remaining
+        kept = best is not None
+        if recheck:
+            # The flow breaks the delivered hook still has, for the run summary.
+            self._hook_flow_problems = (
+                list(best[2]) if kept else list(problems[len(problems) - flow_breaks:])
+                if flow_breaks else []
+            )
+        elif kept:
+            self._hook_flow_problems = []  # a shape-only rewrite was never checked for flow
+        self.artifacts.event(
+            "hook_rewritten" if kept else "hook_rewrite_rejected", stage="lesson",
+            task_id=task_id,
+            message=(
+                "Replaced the hook so each sentence follows from the one before."
+                if kept else
+                "Kept the planned hook: no rewrite was usable or passed more checks."
+            ),
+            problems=problems, before=lesson.hook, after=best[1] if kept else lesson.hook,
+            attempts=attempts,
+        )
+        return lesson.model_copy(update={"hook": best[1]}) if kept else lesson
+
+    async def _recheck_hook(
+        self, planner: PlanningService, candidate: LessonPlan, attempt_id: str,
+    ) -> list[str]:
+        """The flow check of a rewritten hook, as a checkpointed task."""
+
+        async def check() -> dict[str, list[str]]:
+            return {"problems": await planner.check_hook(candidate)}
+
+        data = await self._task(
+            f"{attempt_id}-check", "lesson", None,
+            {"hook": candidate.hook, "central_question": candidate.central_question,
+             "running_example": candidate.running_example.model_dump(mode="json"),
+             "prompt_version": HOOK_PROMPT_VERSION,
+             "structured_output_version": STRUCTURED_OUTPUT_VERSION,
+             "provider": PLANNING_PROVIDER, "model": PLANNING_MODEL},
+            check,
+            dependencies=["lesson"],
+        )
+        return [str(item) for item in data.get("problems") or []]
 
     async def _contract_task(
         self,
@@ -913,6 +2011,12 @@ class PipelineV2:
             if rules:
                 code_payload["notation_rules"] = rules
             notation_kwargs = {"notation_rules": rules} if rules else {}
+            # Added only when the lesson has a running example or motifs, so
+            # runs without a spine keep their code task hashes and requests.
+            world = lesson.visual_world()
+            if world:
+                code_payload["visual_world"] = world
+            world_kwargs = {"visual_world": world} if world else {}
             action = self._revision_actions.get(scene_id)
             previous_code = self._previous_code(scene_id) if action is not None else None
             code_mode = "generate"
@@ -939,12 +2043,14 @@ class PipelineV2:
                         instruction=action.instruction, lesson_scene=lesson_scene,
                         visual_history=visual_history,
                         **notation_kwargs,
+                        **world_kwargs,
                     )
                 return generator.generate(
                     timed_scene, contract, facts, lesson_scene=lesson_scene,
                     visual_history=visual_history,
                     retry_attempt=retry_attempt,
                     **notation_kwargs,
+                    **world_kwargs,
                 )
 
             async with self._code_limit:
@@ -982,53 +2088,65 @@ class PipelineV2:
                 )
             original = _outcome(original_data)
             self._check_notation(code, original)
+            await self._visual_check(
+                generator, scene_id, original, "00", scene_dir / "attempt-00",
+                f"preview-{scene_id}-00",
+            )
             self.artifacts.write_json(
                 artifact_prefix / "attempt-00" / "diagnostics.json",
                 _serialize(original),
             )
             if self.config.verifier_mode == "audit":
                 self._log_audit_outcome(scene_id, "preview", original)
-            selected_code = code
-            selected = original
-            selected_preview_task = f"preview-{scene_id}-00"
-            for repair_attempt in range(1, self.config.max_repairs_per_scene + 1):
-                eligible = (
-                    self.config.repair == "eligible"
-                    and _repair_needed(selected, self.config.verifier_mode)
-                )
-                if not eligible:
-                    break
-                attempt_label = f"{repair_attempt:02d}"
-                repair_task = f"repair-{scene_id}-{attempt_label}"
-                preview_task = f"preview-{scene_id}-{attempt_label}"
-                try:
-                    async with self._repair_limit:
-                        repaired_code_data = await self._task(
-                            repair_task, "vision_repair", scene_id,
-                            {
-                                "code": _hash_text(selected_code),
-                                "findings": [
-                                    item.model_dump(mode="json")
-                                    for item in selected.findings
-                                ],
-                            },
-                            lambda: generator.repair(
-                                scene=timed_scene, contract=contract, code=selected_code,
-                                findings=selected.findings, frame_paths=selected.frame_paths,
-                                lesson_scene=lesson_scene,
-                                visual_history=visual_history,
-                            ),
-                            dependencies=[selected_preview_task],
-                        )
-                    repaired_code = str(repaired_code_data)
-                    if _repair_code_unchanged(selected_code, repaired_code):
-                        self.artifacts.event(
-                            "repair_noop", stage="vision_repair", scene_id=scene_id,
-                            message="Repair returned code identical to the current candidate.",
-                            repair_attempt=repair_attempt,
-                        )
+
+            async def improve(
+                candidate_code: str,
+                candidate: RenderOutcome,
+                candidate_task: str,
+                prefix: str,
+                max_repairs: int,
+            ) -> tuple[str, RenderOutcome, str, bool]:
+                """Repair a candidate for as long as each repair measurably improves it."""
+
+                improved = False
+                for repair_attempt in range(1, max_repairs + 1):
+                    eligible = (
+                        self.config.repair == "eligible"
+                        and _repair_needed(candidate, self.config.verifier_mode)
+                    )
+                    if not eligible:
                         break
-                    else:
+                    attempt_label = f"{prefix}{repair_attempt:02d}"
+                    repair_task = f"repair-{scene_id}-{attempt_label}"
+                    preview_task = f"preview-{scene_id}-{attempt_label}"
+                    try:
+                        async with self._repair_limit:
+                            repaired_code_data = await self._task(
+                                repair_task, "vision_repair", scene_id,
+                                {
+                                    "code": _hash_text(candidate_code),
+                                    "findings": [
+                                        item.model_dump(mode="json")
+                                        for item in candidate.findings
+                                    ],
+                                },
+                                lambda: generator.repair(
+                                    scene=timed_scene, contract=contract, code=candidate_code,
+                                    findings=candidate.findings, frame_paths=_repair_frames(candidate),
+                                    lesson_scene=lesson_scene,
+                                    visual_history=visual_history,
+                                    **world_kwargs,
+                                ),
+                                dependencies=[candidate_task],
+                            )
+                        repaired_code = str(repaired_code_data)
+                        if _repair_code_unchanged(candidate_code, repaired_code):
+                            self.artifacts.event(
+                                "repair_noop", stage="vision_repair", scene_id=scene_id,
+                                message="Repair returned code identical to the current candidate.",
+                                repair_attempt=repair_attempt,
+                            )
+                            break
                         repaired_path = scene_dir / "code" / f"repaired-{attempt_label}.py"
                         repaired_path.write_text(repaired_code, encoding="utf-8")
                         (scene_dir / "code" / f"repaired_raw-{attempt_label}.py").write_text(
@@ -1048,18 +2166,42 @@ class PipelineV2:
                             )
                         repaired = _outcome(repaired_data)
                         self._check_notation(repaired_code, repaired)
+                        await self._visual_check(
+                            generator, scene_id, repaired, attempt_label,
+                            scene_dir / f"attempt-{attempt_label}", preview_task,
+                        )
                         self.artifacts.write_json(
                             artifact_prefix / f"attempt-{attempt_label}" / "diagnostics.json",
                             _serialize(repaired),
                         )
                         if self.config.verifier_mode == "audit":
                             self._log_audit_outcome(scene_id, "repair_preview", repaired)
-                        visual_changed = _repair_visuals_changed(selected, repaired)
-                        if _repair_improves(selected, repaired) and visual_changed:
-                            before_score = _quality(selected)
-                            selected_code, selected = repaired_code, repaired
-                            selected_preview_task = preview_task
-                            result.repaired = True
+                        if not _renders(candidate) and not _renders(repaired):
+                            # Neither version runs, so nothing is lost by moving on:
+                            # the next repair works from the newest code and its
+                            # newest error. A Hydrograph scene whose syntax error
+                            # was fixed but then timed out was given up on here.
+                            self.artifacts.event(
+                                "repair_continued", stage="vision_repair", scene_id=scene_id,
+                                message="The repaired scene still does not render; repairing its new error.",
+                                before_codes=sorted({item.code for item in candidate.findings}),
+                                after_codes=sorted({item.code for item in repaired.findings}),
+                                repair_attempt=repair_attempt,
+                            )
+                            candidate_code, candidate, candidate_task = repaired_code, repaired, preview_task
+                            continue
+                        # A defect seen mid-animation can be fixed without changing
+                        # the frames taken at beat ends; fewer confirmed defects in
+                        # the new video is a visual change too.
+                        visual_changed = (
+                            _repair_visuals_changed(candidate, repaired)
+                            or _visual_errors(repaired) < _visual_errors(candidate)
+                        )
+                        if _repair_improves(candidate, repaired) and visual_changed:
+                            before_score = _quality(candidate)
+                            candidate_code, candidate = repaired_code, repaired
+                            candidate_task = preview_task
+                            improved = True
                             self.artifacts.event(
                                 "repair_accepted", stage="vision_repair", scene_id=scene_id,
                                 before_score=before_score, after_score=_quality(repaired),
@@ -1070,22 +2212,119 @@ class PipelineV2:
                                 "repair_rejected", stage="vision_repair", scene_id=scene_id,
                                 message=("Checkpoint visuals were unchanged." if not visual_changed
                                          else "Objective diagnostics did not improve."),
-                                before_score=_quality(selected), after_score=_quality(repaired),
+                                before_score=_quality(candidate), after_score=_quality(repaired),
                                 repair_attempt=repair_attempt,
                             )
                             break
+                    except (MissingProviderKey, BudgetExceeded) as exc:
+                        self.artifacts.event(
+                            "repair_skipped", stage="vision_repair", scene_id=scene_id,
+                            message=str(exc), repair_attempt=repair_attempt,
+                        )
+                        break
+                    except Exception as exc:
+                        self.artifacts.event(
+                            "repair_failed", stage="vision_repair", scene_id=scene_id,
+                            message=str(exc), repair_attempt=repair_attempt,
+                        )
+                        break
+                return candidate_code, candidate, candidate_task, improved
+
+            selected_code, selected, selected_preview_task, result.repaired = await improve(
+                code, original, f"preview-{scene_id}-00", "", self.config.max_repairs_per_scene,
+            )
+            unrenderable = not _renders(selected)
+            if self.config.repair == "eligible" and code_mode == "generate" and (
+                unrenderable
+                or (getattr(self.config, "visual_qa", False) and _visual_errors(selected))
+            ):
+                # Repairs could not clear what a viewer would see, or could not
+                # make the scene render at all: one fresh design that is told
+                # what to avoid, kept only if it is better.
+                defects = (
+                    [
+                        RENDER_FAILURE_PREFIX + item.message[:400]
+                        for item in selected.findings if item.severity == "error"
+                    ][:3] or [RENDER_FAILURE_PREFIX + (selected.error or "unknown error")[:400]]
+                    if unrenderable else
+                    [item.message for item in selected.findings if item.code in VISUAL_ERROR_CODES]
+                )
+                redesign_task = f"code-{scene_id}-redesign"
+                redesign_preview_task = f"preview-{scene_id}-redesign"
+                try:
+                    async with self._code_limit:
+                        redesign_data = await self._task(
+                            redesign_task, "code_generation", scene_id,
+                            {**code_payload, "avoid_defects": defects},
+                            lambda: generator.generate(
+                                timed_scene, contract, facts, lesson_scene=lesson_scene,
+                                visual_history=visual_history,
+                                retry_attempt=retry_attempt + 1,
+                                avoid_defects=defects,
+                                **notation_kwargs,
+                                **world_kwargs,
+                            ),
+                            dependencies=[selected_preview_task],
+                        )
+                    redesign_code = str(redesign_data)
+                    (scene_dir / "code" / "redesign.py").write_text(redesign_code, encoding="utf-8")
+                    async with self._preview_limit:
+                        redesign_preview = await self._task(
+                            redesign_preview_task, "preview", scene_id,
+                            {"code": _hash_text(redesign_code), "verifier_version": VERIFIER_VERSION,
+                             "contract": contract.model_dump(mode="json")},
+                            lambda: asyncio.to_thread(
+                                self.renderer.render, redesign_code, contract, timed_scene,
+                                scene_dir / "attempt-redesign", quality="low",
+                                timeout_seconds=self.config.preview_timeout_seconds,
+                            ),
+                            dependencies=[redesign_task],
+                        )
+                    redesigned = _outcome(redesign_preview)
+                    self._check_notation(redesign_code, redesigned)
+                    await self._visual_check(
+                        generator, scene_id, redesigned, "redesign",
+                        scene_dir / "attempt-redesign", redesign_preview_task,
+                    )
+                    self.artifacts.write_json(
+                        artifact_prefix / "attempt-redesign" / "diagnostics.json",
+                        _serialize(redesigned),
+                    )
+                    # A fresh layout has its own small slips: one repair round.
+                    redesign_code, redesigned, redesign_preview_task, _ = await improve(
+                        redesign_code, redesigned, redesign_preview_task, "redesign-", 1,
+                    )
+                    if _repair_improves(selected, redesigned):
+                        self.artifacts.event(
+                            "redesign_accepted", stage="visual_qa", scene_id=scene_id,
+                            before_score=_quality(selected), after_score=_quality(redesigned),
+                            defects_before=len(defects),
+                            defects_after=_visual_errors(redesigned),
+                        )
+                        selected_code, selected = redesign_code, redesigned
+                        selected_preview_task = redesign_preview_task
+                        result.repaired = True
+                    else:
+                        self.artifacts.event(
+                            "redesign_rejected", stage="visual_qa", scene_id=scene_id,
+                            message="The fresh design did not measure better; the repaired scene is kept.",
+                            before_score=_quality(selected), after_score=_quality(redesigned),
+                        )
                 except (MissingProviderKey, BudgetExceeded) as exc:
                     self.artifacts.event(
-                        "repair_skipped", stage="vision_repair", scene_id=scene_id,
-                        message=str(exc), repair_attempt=repair_attempt,
+                        "redesign_skipped", stage="visual_qa", scene_id=scene_id, message=str(exc),
                     )
-                    break
                 except Exception as exc:
                     self.artifacts.event(
-                        "repair_failed", stage="vision_repair", scene_id=scene_id,
-                        message=str(exc), repair_attempt=repair_attempt,
+                        "redesign_failed", stage="visual_qa", scene_id=scene_id, message=str(exc),
                     )
-                    break
+            remaining = [item for item in selected.findings if item.code in VISUAL_ERROR_CODES]
+            if remaining:
+                self.artifacts.event(
+                    "visual_defects_remaining", stage="visual_qa", scene_id=scene_id,
+                    message=f"{len(remaining)} confirmed visual defect(s) remain after repair.",
+                    defects=[item.message for item in remaining],
+                )
 
             final_code_path = scene_dir / "code" / "final.py"
             final_code_path.write_text(selected_code, encoding="utf-8")
@@ -1111,7 +2350,97 @@ class PipelineV2:
                         dependencies=[selected_preview_task],
                     )
                 final_render = _outcome(final_data)
+                final_dir, final_task = scene_dir / "final-render", f"render-{scene_id}"
+                if not _renders(final_render) and not _timed_out(final_render):
+                    # The preview of this code ran, so a failed full-quality
+                    # render is often passing (memory, a stopped process): once more.
+                    self.artifacts.event(
+                        "high_render_retry", stage="high_render", scene_id=scene_id,
+                        message=f"The full-quality render failed; rendering once more. {(final_render.error or '')[:300]}",
+                    )
+                    final_dir, final_task = scene_dir / "final-render-retry", f"render-{scene_id}-retry"
+                    async with self._render_limit:
+                        retry_data = await self._task(
+                            final_task, "high_render", scene_id,
+                            {"code": _hash_text(selected_code), "quality": self.config.quality,
+                             "verifier_version": VERIFIER_VERSION},
+                            lambda: asyncio.to_thread(
+                                self.renderer.render, selected_code, contract, timed_scene,
+                                final_dir, quality=self.config.quality,
+                                timeout_seconds=self.config.render_timeout_seconds,
+                            ),
+                            dependencies=[f"render-{scene_id}"],
+                        )
+                    final_render = _outcome(retry_data)
                 self._check_notation(selected_code, final_render)
+                if getattr(self.config, "visual_qa", False) and _renders(final_render):
+                    # A second, independent look at the video the viewer gets:
+                    # one look at the low-quality preview missed real overlaps
+                    # in 3 of 11 scenes that a look at the final render found.
+                    await self._visual_check(
+                        generator, scene_id, final_render, "final", final_dir, final_task,
+                    )
+                    seen_late = [item for item in final_render.findings if item.code in VISUAL_ERROR_CODES]
+                    if seen_late and self.config.repair == "eligible":
+                        # Repair from the selected preview with the final render's
+                        # frames as evidence, render again, and keep the new
+                        # render only if a look at it measures better.
+                        evidence = replace(selected, findings=[*selected.findings, *seen_late])
+                        fixed_code, fixed, fixed_task, improved = await improve(
+                            selected_code, evidence, selected_preview_task, "final-",
+                            FINAL_REPAIRS_PER_SCENE,
+                        )
+                        if improved:
+                            rerender_task = f"render-{scene_id}-final"
+                            try:
+                                async with self._render_limit:
+                                    rerender_data = await self._task(
+                                        rerender_task, "high_render", scene_id,
+                                        {"code": _hash_text(fixed_code), "quality": self.config.quality,
+                                         "verifier_version": VERIFIER_VERSION},
+                                        lambda: asyncio.to_thread(
+                                            self.renderer.render, fixed_code, contract, timed_scene,
+                                            scene_dir / "final-render-2", quality=self.config.quality,
+                                            timeout_seconds=self.config.render_timeout_seconds,
+                                        ),
+                                        dependencies=[fixed_task, final_task],
+                                    )
+                                rerendered = _outcome(rerender_data)
+                                self._check_notation(fixed_code, rerendered)
+                                await self._visual_check(
+                                    generator, scene_id, rerendered, "final-2",
+                                    scene_dir / "final-render-2", rerender_task,
+                                )
+                            except (MissingProviderKey, BudgetExceeded) as exc:
+                                rerendered = None
+                                self.artifacts.event(
+                                    "final_repair_skipped", stage="visual_qa", scene_id=scene_id,
+                                    message=str(exc),
+                                )
+                            if rerendered is not None and _render_acceptable(
+                                rerendered, self.config.verifier_mode, self.config.policy,
+                            ) and _repair_improves(final_render, rerendered):
+                                self.artifacts.event(
+                                    "final_repair_accepted", stage="visual_qa", scene_id=scene_id,
+                                    before_score=_quality(final_render), after_score=_quality(rerendered),
+                                    defects_before=len(seen_late), defects_after=_visual_errors(rerendered),
+                                )
+                                selected_code, selected, selected_preview_task = fixed_code, fixed, fixed_task
+                                final_render = rerendered
+                                final_code_path.write_text(selected_code, encoding="utf-8")
+                                result.preview_path = selected.video_path
+                                result.repaired = True
+                            elif rerendered is not None:
+                                self.artifacts.event(
+                                    "final_repair_rejected", stage="visual_qa", scene_id=scene_id,
+                                    message="The repaired render did not measure better; the first render is kept.",
+                                    before_score=_quality(final_render), after_score=_quality(rerendered),
+                                )
+                # Same code, same layout: the preview's frame-by-frame findings
+                # describe the final render too.
+                final_render.findings.extend(
+                    item for item in selected.findings if item.code in VISUAL_CODES
+                )
                 result.findings = final_render.findings
                 result.frame_paths = final_render.frame_paths or selected.frame_paths
                 if self.config.verifier_mode == "audit":
@@ -1123,7 +2452,21 @@ class PipelineV2:
                 result.render_video_path = str(render_path)
                 if not final_acceptable and self.config.policy == "strict":
                     raise RuntimeError(final_render.error or "High-quality render failed")
-                if not final_acceptable and _source_fallback_allowed(
+                # The animated preview of the same code beats a static page.
+                preview_used = (
+                    not final_acceptable and bool(selected.video_path)
+                    and Path(str(selected.video_path)).is_file()
+                    and _render_acceptable(selected, self.config.verifier_mode, self.config.policy)
+                )
+                if preview_used:
+                    self.artifacts.event(
+                        "high_render_preview_used", stage="high_render", scene_id=scene_id,
+                        message=(
+                            "The full-quality render failed twice; the scene uses its "
+                            f"lower-resolution preview instead of a static page. {(final_render.error or '')[:300]}"
+                        ),
+                    )
+                if not final_acceptable and not preview_used and _source_fallback_allowed(
                     self.config.policy, timed_scene.audio_path
                 ):
                     page = _fallback_page(lesson_scene.source_fact_ids, source)
@@ -1160,7 +2503,9 @@ class PipelineV2:
                     result.final_video_path = str(render_path.resolve())
                 result.success = True
                 retained_findings = bool(final_render.findings)
-                if (
+                if preview_used:
+                    result.status = PREVIEW_RENDER_STATUS
+                elif (
                     self.config.verifier_mode == "enforce"
                     and self.config.policy == "standard"
                     and retained_findings
@@ -1227,6 +2572,109 @@ class PipelineV2:
                 code="NOTATION_DIRECTIVE", severity="error", message=message,
             ))
 
+    async def _visual_check(
+        self,
+        generator: Any,
+        scene_id: str,
+        outcome: RenderOutcome,
+        label: str,
+        attempt_dir: Path,
+        preview_task: str,
+    ) -> None:
+        """Watch a rendered preview frame by frame and add the defects confirmed in it.
+
+        The trace verifier sees objects only at beat ends; this catches what
+        a viewer sees while things move. Without a key or budget the check is
+        skipped and recorded, never fatal.
+        """
+
+        if not getattr(self.config, "visual_qa", False) or not outcome.render_success:
+            return
+        video = Path(outcome.video_path) if outcome.video_path else None
+        if video is None or not video.is_file():
+            return
+        duration = outcome.duration_seconds or probe_duration(video)
+        task_id = f"visual-qa-{scene_id}-{label}"
+        try:
+            data = await self._task(
+                task_id, "visual_qa", scene_id,
+                {"video": _file_signature(video), "prompt_version": VISUAL_QA_PROMPT_VERSION,
+                 "model": TEXT_MODEL},
+                lambda: review_frames(
+                    generator.router, scene_id=scene_id, video_path=video, duration=duration,
+                    out_dir=attempt_dir / "visual_qa", task_id=task_id,
+                ),
+                dependencies=[preview_task],
+            )
+        except (MissingProviderKey, BudgetExceeded) as exc:
+            self.artifacts.event(
+                "visual_qa_skipped", stage="visual_qa", scene_id=scene_id, task_id=task_id,
+                message=str(exc),
+            )
+            return
+        except Exception as exc:
+            self.artifacts.event(
+                "visual_qa_failed", stage="visual_qa", scene_id=scene_id, task_id=task_id,
+                message=str(exc),
+            )
+            return
+        findings = [VerificationFinding.model_validate(item) for item in data or []]
+        unconfirmed = [item.message for item in findings if item.code == UNCONFIRMED_CODE]
+        if unconfirmed:
+            # Kept out of the findings: half of first-look reports were not
+            # there, and they would steer repairs and scores.
+            self.artifacts.event(
+                "visual_qa_unconfirmed", stage="visual_qa", scene_id=scene_id, task_id=task_id,
+                message=f"{len(unconfirmed)} reported defect(s) were not visible on a closer look.",
+                defects=unconfirmed,
+            )
+        outcome.findings.extend(item for item in findings if item.code != UNCONFIRMED_CODE)
+
+    def _flag_visual_defects(self, result: RunResult, successful: list[SceneResult]) -> None:
+        """Mark the video for review when confirmed visual defects are still in it."""
+
+        unresolved = [
+            (item.scene_id, finding) for item in successful
+            if item.final_video_path and not item.fallback_used
+            for finding in item.findings if finding.code in REVIEW_FINDING_CODES
+        ]
+        if not unresolved or not result.final_video_path:
+            return
+        self.artifacts.write_json("visual_review.json", [
+            {"scene_id": scene_id, "code": finding.code, "message": finding.message,
+             "timestamp": finding.timestamp, "frame": finding.screenshot_path}
+            for scene_id, finding in unresolved
+        ])
+        result.delivery_status = "needs_review"
+        result.delivery_summary.extend(
+            f"{scene_id}: {finding.message}" for scene_id, finding in unresolved
+        )
+        if result.status == RunStatus.SUCCESS:
+            result.status = RunStatus.PARTIAL_SUCCESS
+        note = (
+            f"{len(unresolved)} visual defect(s) remain that repair and redesign could "
+            "not fix; inspect visual_review.json."
+        )
+        result.message = f"{result.message} {note}".strip()
+        self.artifacts.event(
+            "visual_review_needed", stage="visual_qa", message=note,
+            scenes=sorted({scene_id for scene_id, _ in unresolved}),
+        )
+
+    def _flag_for_review(
+        self, result: RunResult, event: str, stage: str, lines: list[str], note: str,
+    ) -> None:
+        """Mark a delivered video for review with ``lines`` in its summary."""
+
+        if not lines or not result.final_video_path:
+            return
+        result.delivery_status = "needs_review"
+        result.delivery_summary.extend(lines)
+        if result.status == RunStatus.SUCCESS:
+            result.status = RunStatus.PARTIAL_SUCCESS
+        result.message = f"{result.message} {note}".strip()
+        self.artifacts.event(event, stage=stage, message=note, problems=lines)
+
     def _previous_code(self, scene_id: str) -> Optional[str]:
         previous = self._previous_scene_results.get(scene_id)
         path = previous.final_code_path if previous else None
@@ -1266,9 +2714,12 @@ class PipelineV2:
     ) -> Any:
         payload = _serialize(input_payload)
         input_hash = _hash_text(json.dumps(payload, sort_keys=True, default=str))
+        # Look up the cache before recording the new hash: upsert_task stores
+        # input_hash, so checking afterwards always matched and a task whose
+        # inputs had changed was served its old output.
+        cached = self.store.task_output(task_id, input_hash)
         self.store.upsert_task(task_id, stage, scene_id, input_hash, dependencies)
         worker = asyncio.current_task().get_name() if asyncio.current_task() else "main"
-        cached = self.store.task_output(task_id, input_hash)
         if cached is not None:
             self.artifacts.event(
                 "task_resumed", stage=stage, scene_id=scene_id, task_id=task_id,
@@ -1372,6 +2823,92 @@ async def _return(value: T) -> T:
     return value
 
 
+def _speaks_hook(lesson: LessonPlan, narration: NarrationPlan) -> bool:
+    hook = " ".join((lesson.hook or "").split())
+    first = narration.scenes[0].beats[0].text.lstrip() if narration.scenes else ""
+    return bool(hook) and first.startswith(hook)
+
+
+def _beat_fix_problem(before: str, after: str) -> Optional[str]:
+    """Why a beat fix cannot replace ``before``; ``None`` when it can."""
+
+    if not after:
+        return "it is empty"
+    if after == " ".join(before.split()):
+        return "it left the beat unchanged"
+    added = len(after.split()) - len(before.split())
+    limit = BEAT_FIX_MAX_EXTRA_WORDS + BEAT_FIX_WORD_TOLERANCE
+    if added > limit:
+        return f"it adds {added} words, more than {limit}"
+    return None
+
+
+def _digest(payload: Any) -> str:
+    """Short, stable hash of a task's inputs, for ids the store must not reuse."""
+    return _hash_text(json.dumps(_serialize(payload), sort_keys=True, default=str))[:10]
+
+
+def _clip_payload(clip: PresenterClip) -> dict[str, Any]:
+    return {
+        "path": str(Path(clip.path).resolve()),
+        "duration_seconds": clip.duration_seconds,
+        "synthetic": clip.synthetic,
+        "provider": clip.provider,
+        "detail": clip.detail,
+    }
+
+
+def _clip_from(data: dict[str, Any]) -> PresenterClip:
+    return PresenterClip(
+        path=Path(data["path"]), duration_seconds=float(data["duration_seconds"]),
+        synthetic=bool(data["synthetic"]), provider=str(data["provider"]),
+        detail=dict(data.get("detail") or {}),
+    )
+
+
+def _refuses_template(bridge: BridgeProposal, lesson: LessonPlan) -> bool:
+    """A planned lesson never puts template bridge text on camera."""
+    return bool(lesson.central_question.strip()) and is_template_text(bridge.text)
+
+
+def _presenter_fades(timeline: list[TimelineSegment]) -> list[tuple[float, float]]:
+    """(fade-in, fade-out) per segment: a fade through black at each presenter/Manim cut."""
+    fades = []
+    for index, segment in enumerate(timeline):
+        def cut(other: int) -> bool:
+            if not 0 <= other < len(timeline):
+                return False
+            return (segment.mode == "presenter") != (timeline[other].mode == "presenter")
+
+        fades.append((
+            PRESENTER_FADE_SECONDS if cut(index - 1) else 0.0,
+            PRESENTER_FADE_SECONDS if cut(index + 1) else 0.0,
+        ))
+    return fades
+
+
+def _timeline_clips(
+    scene_clips: list[SceneClip],
+    timeline: list[TimelineSegment],
+    bridge_clips: dict[str, tuple[BridgeProposal, PresenterClip]],
+) -> list[SceneClip]:
+    """Scene and presenter clips for the delivery gate, in playing order."""
+    by_scene = {clip.scene_id: clip for clip in scene_clips}
+    ordered: list[SceneClip] = []
+    for segment in timeline:
+        if segment.mode == "presenter" and segment.scene_id in bridge_clips:
+            clip = bridge_clips[segment.scene_id][1]
+            ordered.append(SceneClip(
+                scene_id=segment.scene_id, composed_path=Path(clip.path),
+                narration_seconds=clip.duration_seconds,
+                silent_narration=bool(clip.detail.get("silent_narration")),
+                mode="presenter",
+            ))
+        elif segment.scene_id in by_scene:
+            ordered.append(by_scene.pop(segment.scene_id))
+    return ordered + list(by_scene.values())
+
+
 def _write_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
@@ -1421,6 +2958,29 @@ def _repair_code_unchanged(original_code: str, repaired_code: str) -> bool:
 
 def _repair_improves(original: RenderOutcome, repaired: RenderOutcome) -> bool:
     return _quality(repaired) < _quality(original)
+
+
+def _renders(outcome: RenderOutcome) -> bool:
+    """The code passed the static checks and Manim produced a video."""
+    return _quality(outcome)[0] == 0
+
+
+def _timed_out(outcome: RenderOutcome) -> bool:
+    return any(item.code == "RENDER_TIMEOUT" for item in outcome.findings)
+
+
+def _visual_errors(outcome: RenderOutcome) -> int:
+    """Confirmed frame-check defects a viewer would see."""
+    return sum(item.code in VISUAL_ERROR_CODES for item in outcome.findings)
+
+
+def _repair_frames(outcome: RenderOutcome) -> list[str]:
+    """Frames for the repair model: the clearest frame of each seen defect first."""
+    seen = [
+        item.screenshot_path for item in outcome.findings
+        if item.code in VISUAL_CODES and item.screenshot_path
+    ]
+    return list(dict.fromkeys([*seen[:4], *outcome.frame_paths]))
 
 
 def _repair_needed(outcome: RenderOutcome, verifier_mode: str) -> bool:
