@@ -14,7 +14,10 @@ from src.cli import pdf2manim
 from src.pipeline_v2 import PipelineV2, PipelineV2Config, RunStatus
 from src.pipeline_v2.generation import _lesson_brief
 from src.pipeline_v2.models import (
+    BRIEF_MAX_COST_USD,
+    BRIEF_MAX_PRESENTER_SECONDS,
     DEEP_MAX_COST_USD,
+    DEEP_MAX_PRESENTER_SECONDS,
     MAX_V2_SCENES,
     LessonPlan,
     LessonScene,
@@ -80,13 +83,16 @@ class _Router:
 
 def test_deep_mode_gets_more_scenes_budget_and_render_time_unless_set():
     brief = PipelineV2Config()
-    assert (brief.mode, brief.max_scenes, brief.max_cost_usd) == ("brief", 12, 3.0)
+    assert (brief.mode, brief.max_scenes, brief.max_cost_usd) == ("brief", 12, 4.0)
     deep = PipelineV2Config(mode="deep")
     assert (deep.max_scenes, deep.max_cost_usd) == (MAX_V2_SCENES, DEEP_MAX_COST_USD)
+    # Room for the opening, every chapter intro and the hard-step intros.
+    assert (brief.max_presenter_seconds, deep.max_presenter_seconds) == (60.0, DEEP_MAX_PRESENTER_SECONDS)
+    assert (DEEP_MAX_COST_USD, DEEP_MAX_PRESENTER_SECONDS) == (20.0, 120.0)
     assert deep.preview_timeout_seconds > brief.preview_timeout_seconds
     assert deep.render_timeout_seconds > brief.render_timeout_seconds
-    chosen = PipelineV2Config(mode="deep", max_scenes=10, max_cost_usd=6.0)
-    assert (chosen.max_scenes, chosen.max_cost_usd) == (10, 6.0)
+    chosen = PipelineV2Config(mode="deep", max_scenes=10, max_cost_usd=6.0, max_presenter_seconds=30)
+    assert (chosen.max_scenes, chosen.max_cost_usd, chosen.max_presenter_seconds) == (10, 6.0, 30)
     resumed = PipelineV2Config.model_validate(json.loads(deep.model_dump_json()))
     assert (resumed.mode, resumed.max_scenes) == ("deep", MAX_V2_SCENES)
     assert PipelineV2Config.model_validate({}).mode == "brief"  # old run.json
@@ -103,13 +109,15 @@ def _convert(tmp_path, *args: str, input_text=None):
 
 def test_cli_mode_option_and_labels(tmp_path):
     config, output = _convert(tmp_path)
-    assert config.mode == "brief" and config.max_cost_usd == 3.0 and config.max_scenes == 12
+    assert config.mode == "brief" and config.max_cost_usd == 4.0 and config.max_scenes == 12
     assert f"Mode:        {MODE_LABELS['brief']}" in output
     config, output = _convert(tmp_path, "--mode", "deep")
     assert (config.mode, config.max_scenes, config.max_cost_usd) == ("deep", MAX_V2_SCENES, DEEP_MAX_COST_USD)
-    assert f"Mode:        {MODE_LABELS['deep']}" in output and "API budget:  $15.00" in output
-    config, _ = _convert(tmp_path, "--mode", "deep", "--max-cost", "7", "--max-scenes", "9")
-    assert (config.max_cost_usd, config.max_scenes) == (7.0, 9)
+    assert f"Mode:        {MODE_LABELS['deep']}" in output and "API budget:  $20.00" in output
+    assert config.max_presenter_seconds == DEEP_MAX_PRESENTER_SECONDS
+    config, _ = _convert(tmp_path, "--mode", "deep", "--max-cost", "7", "--max-scenes", "9",
+                         "--max-presenter-seconds", "45")
+    assert (config.max_cost_usd, config.max_scenes, config.max_presenter_seconds) == (7.0, 9, 45.0)
 
 
 def test_cli_asks_for_the_mode_at_the_start_in_a_terminal(monkeypatch):
@@ -225,3 +233,26 @@ def test_a_deep_dry_run_is_labelled_and_keyed_by_mode(monkeypatch, tmp_path):
     assert json.loads((run_dir / "run.json").read_text())["config"]["mode"] == "deep"
     report = (run_dir / "report.html").read_text(encoding="utf-8")
     assert f"Mode: <strong>{MODE_LABELS['deep']}" in report
+
+
+def test_help_and_setup_quote_the_current_mode_defaults():
+    # The budgets once changed in models.py while SETUP.md still said $3 and
+    # $15 and the help $15: these texts must follow the constants.
+    brief = PipelineV2Config()
+    assert (brief.max_cost_usd, brief.max_presenter_seconds) == (
+        BRIEF_MAX_COST_USD, BRIEF_MAX_PRESENTER_SECONDS,
+    )
+    result = CliRunner().invoke(pdf2manim, ["convert", "--help"], terminal_width=400)
+    assert result.exit_code == 0, result.output
+    help_text = " ".join(result.output.split())
+    assert f"[default: {BRIEF_MAX_COST_USD:g} for brief, {DEEP_MAX_COST_USD:g} for deep]" in help_text
+    assert (f"(default {BRIEF_MAX_PRESENTER_SECONDS:g} for brief, "
+            f"{DEEP_MAX_PRESENTER_SECONDS:g} for deep)") in help_text
+
+    setup = (Path(__file__).resolve().parents[1] / "SETUP.md").read_text(encoding="utf-8")
+    rows = {line.split("|")[1].strip(): line for line in setup.splitlines()
+            if line.startswith("| `brief`") or line.startswith("| `deep`")}
+    assert f"Budget ${BRIEF_MAX_COST_USD:g}," in rows["`brief` (default)"]
+    assert f"up to {BRIEF_MAX_PRESENTER_SECONDS:g} s of presenter" in rows["`brief` (default)"]
+    assert f"Budget ${DEEP_MAX_COST_USD:g}," in rows["`deep`"]
+    assert f"up to {DEEP_MAX_PRESENTER_SECONDS:g} s of presenter" in rows["`deep`"]

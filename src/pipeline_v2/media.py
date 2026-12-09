@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 from collections import Counter
 from pathlib import Path
@@ -22,11 +23,38 @@ from .models import TimelineSegment
 
 # Delivery loudness (EBU R128 speech convention) and one sample rate everywhere.
 NARRATION_FILTER = "loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000"
+NARRATION_TARGET_LUFS = -16.0
+# Sample-peak ceiling of the limiter in speech_level_filter (-2 dBFS), a
+# little under the -1.5 dBTP delivery limit to leave room for true peaks.
+SPEECH_LIMIT = 0.794
+SPEECH_MAX_GAIN_DB = 20.0
 NARRATION_CLIP_TOLERANCE_SECONDS = 0.05
 _AUDIO_ARGS = ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
 _VIDEO_ARGS = ["-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p"]
 # Windows caps a command line near 32k characters; long graphs go to a file.
 _INLINE_FILTER_LIMIT = 6000
+
+
+def speech_level_filter(source: Path) -> str:
+    """Audio filter that brings a short speech clip to the narration loudness.
+
+    One-pass loudnorm falls back to dynamic mode whenever reaching the target
+    would push a peak over the limit, and on a clip of a few seconds that mode
+    stops 1.5-2 LU short: presenter bridges came out near -17.8 LUFS and were
+    flagged, and the delivery gate's linear re-normalisation fails the same
+    way. Instead the clip is measured once and lifted by the missing gain,
+    with a limiter catching the few peaks the gain pushes too high. Falls
+    back to ``NARRATION_FILTER`` when the clip cannot be measured.
+    """
+    measured = media_probe.measure_loudness(str(source))
+    if measured is None or not math.isfinite(measured.integrated):
+        return NARRATION_FILTER
+    gain = max(-SPEECH_MAX_GAIN_DB, min(SPEECH_MAX_GAIN_DB, NARRATION_TARGET_LUFS - measured.integrated))
+    return (
+        f"volume={gain:.2f}dB,"
+        f"alimiter=limit={SPEECH_LIMIT}:level=disabled:attack=5:release=50,"
+        "aresample=48000"
+    )
 
 
 class SegmentRenderer(Protocol):

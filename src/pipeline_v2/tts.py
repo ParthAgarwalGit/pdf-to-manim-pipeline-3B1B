@@ -723,7 +723,10 @@ def _generate_content_tts(text: str, voice: str) -> tuple[bytes, int]:
     from google import genai
     from google.genai import types
 
-    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+    # Same limit as the REST path above: a stalled request must not hang the run.
+    client = genai.Client(
+        api_key=os.environ["GEMINI_API_KEY"], http_options=types.HttpOptions(timeout=180_000),
+    )
     response = client.models.generate_content(
         model=TTS_MODEL,
         contents=text,

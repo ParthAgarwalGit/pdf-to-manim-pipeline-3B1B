@@ -368,8 +368,17 @@ class SceneResult(BaseModel):
     error: Optional[str] = None
 
 
+# Brief (the default mode) budget and presenter cap. The CLI help and the
+# SETUP.md mode table quote these; tests/test_v2_modes.py keeps them in step.
+BRIEF_MAX_COST_USD = 4.0
+BRIEF_MAX_PRESENTER_SECONDS = 60.0
+
 # In-depth lecture defaults, applied when the caller did not set them.
-DEEP_MAX_COST_USD = 15.0
+# 120 s of presenter lets the opening, every chapter intro and the hard-step
+# intros render; at $15 the 60 s cap left later chapters with none, and $20
+# keeps the visual check's share about where it was beside that presenter.
+DEEP_MAX_COST_USD = 20.0
+DEEP_MAX_PRESENTER_SECONDS = 120.0
 DEEP_PREVIEW_TIMEOUT_SECONDS = 240
 DEEP_RENDER_TIMEOUT_SECONDS = 1200
 
@@ -387,7 +396,9 @@ class PipelineV2Config(BaseModel):
     policy: Literal["standard", "strict"] = "standard"
     repair: Literal["off", "eligible"] = "eligible"
     verifier_mode: Literal["enforce", "audit"] = "enforce"
-    max_cost_usd: float = Field(default=3.0, gt=0.0)
+    # Brief default: room for the frame-by-frame visual check and presenter
+    # bridges on top of a typical $2.50 brief, so neither is skipped for budget.
+    max_cost_usd: float = Field(default=BRIEF_MAX_COST_USD, gt=0.0)
     min_scenes: Optional[int] = Field(default=None, ge=1, le=MAX_V2_SCENES)
     max_scenes: int = Field(default=12, ge=1, le=MAX_V2_SCENES)
     pacing: Literal["standard", "relaxed"] = "standard"
@@ -403,6 +414,9 @@ class PipelineV2Config(BaseModel):
     repair_workers: int = Field(default=1, ge=1, le=2)
     render_workers: int = Field(default=1, ge=1, le=2)
     max_repairs_per_scene: int = Field(default=3, ge=0, le=3)
+    # Every preview is also watched frame by frame by a vision model; defects
+    # it confirms are repaired, then redesigned once, then flagged for review.
+    visual_qa: bool = True
     preview_timeout_seconds: int = Field(default=120, ge=10)
     render_timeout_seconds: int = Field(default=600, ge=30)
     # Generated Manim always runs with scrubbed secrets in a scratch directory;
@@ -424,20 +438,22 @@ class PipelineV2Config(BaseModel):
     # presenter/bridges.json; only approved bridges are rendered.
     presenter: Literal["off", "gemini", "d-id"] = "off"
     approve_bridges: bool = False
-    max_presenter_seconds: float = Field(default=60.0, ge=0)
+    max_presenter_seconds: float = Field(default=BRIEF_MAX_PRESENTER_SECONDS, ge=0)
     presenter_persona: str = ""
     presenter_profile: Optional[Path] = None  # d-id: professor profile with consent
     avatar_image_url: Optional[str] = None    # d-id: the avatar image
 
     @model_validator(mode="after")
     def apply_mode_defaults(self) -> "PipelineV2Config":
-        """A deep lecture gets more scenes, budget and render time unless they were set."""
+        """A deep lecture gets more scenes, budget, presenter time and render time unless set."""
 
         if self.mode == "deep":
             if "max_scenes" not in self.model_fields_set:
                 self.max_scenes = MAX_V2_SCENES
             if "max_cost_usd" not in self.model_fields_set:
                 self.max_cost_usd = DEEP_MAX_COST_USD
+            if "max_presenter_seconds" not in self.model_fields_set:
+                self.max_presenter_seconds = DEEP_MAX_PRESENTER_SECONDS
             self.preview_timeout_seconds = max(self.preview_timeout_seconds, DEEP_PREVIEW_TIMEOUT_SECONDS)
             self.render_timeout_seconds = max(self.render_timeout_seconds, DEEP_RENDER_TIMEOUT_SECONDS)
         return self

@@ -10,7 +10,13 @@ from typing import Optional
 import click
 
 from src.pipeline_v2 import PipelineV2, PipelineV2Config, RunStatus
-from src.pipeline_v2.models import MAX_V2_SCENES
+from src.pipeline_v2.models import (
+    BRIEF_MAX_COST_USD,
+    BRIEF_MAX_PRESENTER_SECONDS,
+    DEEP_MAX_COST_USD,
+    DEEP_MAX_PRESENTER_SECONDS,
+    MAX_V2_SCENES,
+)
 from src.pipeline_v2.prompt_text import DEFAULT_VOICE, MODE_DESCRIPTIONS, MODE_LABELS, MODES
 
 
@@ -89,6 +95,15 @@ def pdf2manim() -> None:
     help="Maximum sequential improving repair attempts for each scene.",
 )
 @click.option(
+    "--visual-qa/--no-visual-qa",
+    default=True,
+    show_default=True,
+    help=(
+        "Watch each preview frame by frame with a vision model; confirmed overlaps and "
+        "cut-off objects are repaired, redesigned once, or flagged for review."
+    ),
+)
+@click.option(
     "--verifier-mode",
     type=click.Choice(["enforce", "audit"]),
     default="enforce",
@@ -107,7 +122,9 @@ def pdf2manim() -> None:
 )
 @click.option(
     "--max-cost", type=click.FloatRange(min=0.01), default=None,
-    help="API budget in dollars [default: 3 for brief, 15 for deep].",
+    # Read from the mode defaults, so the help can never quote an old budget.
+    help=(f"API budget in dollars [default: {BRIEF_MAX_COST_USD:g} for brief, "
+          f"{DEEP_MAX_COST_USD:g} for deep]."),
 )
 @click.option(
     "--min-scenes",
@@ -169,8 +186,11 @@ def pdf2manim() -> None:
     help="Approve every proposed bridge (otherwise approve with `pdf2manim bridges`).",
 )
 @click.option(
-    "--max-presenter-seconds", type=click.FloatRange(min=0), default=60.0, show_default=True,
-    help="Cap on presenter video in one run.",
+    "--max-presenter-seconds", type=click.FloatRange(min=0), default=None,
+    help=(f"Cap on presenter video in one run (default {BRIEF_MAX_PRESENTER_SECONDS:g} for "
+          f"brief, {DEEP_MAX_PRESENTER_SECONDS:g} for deep). When not "
+          "every bridge fits, the opening, then chapter intros, then hard steps render first; "
+          "their cost is kept back from visual QA."),
 )
 @click.option("--presenter-persona", default="", help="gemini: a worded description of the fictional presenter.")
 @click.option(
@@ -189,6 +209,7 @@ def convert(
     strict: bool,
     repair: str,
     max_repairs_per_scene: int,
+    visual_qa: bool,
     verifier_mode: str,
     mode: Optional[str],
     max_cost: Optional[float],
@@ -213,7 +234,7 @@ def convert(
     plan_path: Optional[Path],
     presenter: str,
     approve_bridges: bool,
-    max_presenter_seconds: float,
+    max_presenter_seconds: Optional[float],
     presenter_persona: str,
     presenter_profile: Optional[Path],
     avatar_image_url: Optional[str],
@@ -221,9 +242,12 @@ def convert(
     """Run a new V2 conversion for INPUT_PDF."""
     effective_policy = "strict" if strict else policy
     mode = _choose_mode(mode)
-    # Budget and scene ceiling default by mode (PipelineV2Config) unless given.
+    # Budget, scene ceiling and presenter cap default by mode (PipelineV2Config) unless given.
     mode_settings = {
-        key: value for key, value in {"max_cost_usd": max_cost, "max_scenes": max_scenes}.items()
+        key: value for key, value in {
+            "max_cost_usd": max_cost, "max_scenes": max_scenes,
+            "max_presenter_seconds": max_presenter_seconds,
+        }.items()
         if value is not None
     }
     if min_scenes is not None and max_scenes is not None and min_scenes > max_scenes:
@@ -254,6 +278,7 @@ def convert(
         policy=effective_policy,
         repair=repair,
         max_repairs_per_scene=max_repairs_per_scene,
+        visual_qa=visual_qa,
         verifier_mode=verifier_mode,
         min_scenes=min_scenes,
         pacing=pacing,
@@ -274,7 +299,6 @@ def convert(
         concept_plan=concept_plan.model_dump(mode="json") if concept_plan else None,
         presenter=presenter,
         approve_bridges=approve_bridges,
-        max_presenter_seconds=max_presenter_seconds,
         presenter_persona=presenter_persona,
         presenter_profile=presenter_profile.resolve() if presenter_profile else None,
         avatar_image_url=avatar_image_url,
@@ -287,13 +311,13 @@ def convert(
     click.echo(f"  API budget:  ${config.max_cost_usd:.2f}")
     click.echo(f"  Repair:      {repair}")
     click.echo(f"  Repair cap:  {max_repairs_per_scene} per scene")
-    click.echo(f"  Verifier:    {verifier_mode}")
+    click.echo(f"  Verifier:    {verifier_mode}{', frame-by-frame visual check' if visual_qa else ''}")
     click.echo(f"  Scene range: {min_scenes or 'auto'}-{config.max_scenes}")
     click.echo(f"  Pacing:      {pacing}")
     click.echo(f"  API workers: {api_workers} (code {code_workers}, preview {preview_workers})")
     if presenter != "off":
         approval = "all approved" if approve_bridges else "approve with `pdf2manim bridges`"
-        click.echo(f"  Presenter:   {presenter}, up to {max_presenter_seconds:g}s ({approval})")
+        click.echo(f"  Presenter:   {presenter}, up to {config.max_presenter_seconds:g}s ({approval})")
     result = PipelineV2(config).run(input_pdf)
     _print_result(result)
 

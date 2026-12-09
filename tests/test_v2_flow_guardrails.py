@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from src.pipeline_v2 import PipelineV2
+from src.pipeline_v2.pipeline import HOOK_REWRITE_ATTEMPTS
 from src.pipeline_v2.models import LessonPlan, NarrationPlan, SourceDocument, SourceFact
 from src.pipeline_v2.observability import RunArtifacts
 from src.pipeline_v2.planning import (
@@ -47,8 +48,8 @@ BROKEN_HOOK = (
     "without our predictions ever shooting below 0 or above 1?"
 )
 CHAIN_HOOK = (
-    "Put a square on each side of a three, four, five triangle. The small squares hold nine "
-    "and sixteen tiles. The big one holds twenty five. Why do they always fill it?"
+    "Put squares on the sides of a three, four, five triangle. The small ones hold nine "
+    "and sixteen tiles. The big one holds twenty five. Why do they always fit?"
 )
 
 
@@ -108,21 +109,32 @@ def _events(pipeline: PipelineV2, name: str) -> list[dict]:
 
 
 class _Planner:
+    """Rewrites the hook to ``new_hook`` (or each of ``rewrites`` in turn).
+
+    The flow check finds ``flow_problems`` in the planned hook and, in a
+    rewrite, what ``rewrite_flow`` lists for its text (nothing by default).
+    """
+
     presenter_opens = True
 
-    def __init__(self, new_hook: str, flow_problems=()):
-        self.new_hook = new_hook
+    def __init__(self, new_hook: str, flow_problems=(), rewrites=None, rewrite_flow=None):
+        self.written = list(rewrites) if rewrites is not None else [new_hook]
         self.flow_problems = list(flow_problems)
+        self.rewrite_flow = dict(rewrite_flow or {})
         self.checked = 0
         self.problems: list[str] = []
+        self.asked: list[list[str]] = []
 
     async def check_hook(self, lesson):
         self.checked += 1
+        if lesson.hook in self.written:
+            return list(self.rewrite_flow.get(lesson.hook, []))
         return list(self.flow_problems)
 
     async def rewrite_hook(self, lesson, problems):
         self.problems = list(problems)
-        return self.new_hook
+        self.asked.append(list(problems))
+        return self.written[min(len(self.asked), len(self.written)) - 1]
 
 
 def _review(**extra) -> dict:
@@ -304,10 +316,56 @@ def test_settle_hook_rewrites_a_hook_whose_sentences_do_not_follow(tmp_path):
     settled = asyncio.run(pipeline._settle_hook(planner, _lesson(JUMPING_HOOK)))
 
     assert settled.hook == CHAIN_HOOK
-    assert planner.checked == 1 and planner.problems == [FLOW_PROBLEM]
+    # The planned hook is checked, then the rewrite is checked the same way.
+    assert planner.checked == 2 and planner.problems == [FLOW_PROBLEM]
     (checked,) = _events(pipeline, "hook_checked")
     assert checked["problems"] == [FLOW_PROBLEM]
     assert len(_events(pipeline, "hook_rewritten")) == 1
+    pipeline.store.close()
+
+
+# The squeeze that broke the shipped LDA hook: a fine shape, but jargon and a
+# line nobody has introduced.
+SQUEEZED_HOOK = (
+    "We separate passing and failing students. Splitting the group centers seems obvious. "
+    "Why should spread tilt the line?"
+)
+SQUEEZE_BREAK = (
+    'The sentence "Why should spread tilt the line?" does not follow: no line has been introduced.'
+)
+
+
+def test_a_rewrite_is_rechecked_and_rewritten_again_until_it_follows(tmp_path):
+    pipeline = _pipeline(tmp_path)
+    assert hook_problems(SQUEEZED_HOOK, True) == []
+    planner = _Planner(
+        "", flow_problems=[FLOW_PROBLEM], rewrites=[SQUEEZED_HOOK, CHAIN_HOOK],
+        rewrite_flow={SQUEEZED_HOOK: [SQUEEZE_BREAK]},
+    )
+
+    settled = asyncio.run(pipeline._settle_hook(planner, _lesson(JUMPING_HOOK)))
+
+    assert settled.hook == CHAIN_HOOK
+    assert planner.asked == [[FLOW_PROBLEM], [SQUEEZE_BREAK]]  # told what was still wrong
+    (event,) = _events(pipeline, "hook_rewritten")
+    assert [attempt["problems"] for attempt in event["attempts"]] == [[SQUEEZE_BREAK], []]
+    pipeline.store.close()
+
+
+def test_a_rewrite_that_breaks_the_flow_never_replaces_a_hook_that_follows(tmp_path):
+    pipeline = _pipeline(tmp_path)
+    long_hook = CHAIN_HOOK + " " + " ".join(["More words."] * 20)  # follows, but too long
+    squeezed = [SQUEEZED_HOOK, SQUEEZED_HOOK.replace("passing", "good"),
+                SQUEEZED_HOOK.replace("passing", "strong")]
+    planner = _Planner(
+        "", rewrites=squeezed, rewrite_flow={hook: [SQUEEZE_BREAK] for hook in squeezed},
+    )
+
+    settled = asyncio.run(pipeline._settle_hook(planner, _lesson(long_hook)))
+
+    assert settled.hook == long_hook  # longer is better than not making sense
+    assert len(planner.asked) == HOOK_REWRITE_ATTEMPTS
+    assert len(_events(pipeline, "hook_rewrite_rejected")) == 1
     pipeline.store.close()
 
 
@@ -381,7 +439,7 @@ class _SequencePlanner(_Planner):
     """Answers each rewrite request with the next hook in ``hooks``."""
 
     def __init__(self, hooks, flow_problems=()):
-        super().__init__("", flow_problems)
+        super().__init__("", flow_problems, rewrites=hooks)
         self.hooks = list(hooks)
         self.requests: list[tuple[str, list[str]]] = []
 
@@ -796,4 +854,67 @@ def test_a_reviewer_failure_without_breaks_still_gets_the_whole_rewrite(monkeypa
     ((feedback),) = planner.rewrites
     assert feedback[0] == "Open on the triangle." and any("notice" in item for item in feedback[1:])
     assert kept.scenes[0].beats[0].text == "A rewritten opening."
+    pipeline.store.close()
+
+
+def test_deep_narration_orients_the_student_before_hard_steps():
+    deep = narration_instructions("Pace.", 135, True, mode="deep")
+    brief = narration_instructions("Pace.", 135, True, mode="brief")
+    rule = "Orient the student before every hard step."
+    assert rule in deep and rule not in brief
+    assert "a derive or connect scene that follows a scene with another role" in deep
+    assert '"Now we will derive QDA."' in deep  # the announcement it must not make
+
+
+def test_hook_rules_ask_for_plain_words_and_check_for_them():
+    assert "Use words a newcomer already knows." in HOOK_CHAIN
+    check = hook_check_instructions()
+    assert "a technical term, symbol or shorthand a newcomer would not know" in check
+    assert "something only a picture would show" in check
+    assert "what we are trying to do or find out" in check
+
+
+def test_the_delivered_hook_keeps_its_unresolved_breaks_on_record(tmp_path):
+    # Revise mode: every rewrite still breaks, so the planned hook's break stays.
+    pipeline = _pipeline(tmp_path)
+    squeezed = [SQUEEZED_HOOK, SQUEEZED_HOOK.replace("passing", "good"),
+                SQUEEZED_HOOK.replace("passing", "strong")]
+    planner = _Planner("", flow_problems=[FLOW_PROBLEM], rewrites=squeezed,
+                       rewrite_flow={hook: [SQUEEZE_BREAK, FLOW_PROBLEM] for hook in squeezed})
+    asyncio.run(pipeline._settle_hook(planner, _lesson(JUMPING_HOOK)))
+    assert pipeline._hook_flow_problems == [FLOW_PROBLEM]
+    pipeline.store.close()
+
+    # A rewrite that follows clears the record.
+    pipeline = _pipeline(tmp_path / "clean")
+    asyncio.run(pipeline._settle_hook(_Planner(CHAIN_HOOK, flow_problems=[FLOW_PROBLEM]),
+                                      _lesson(JUMPING_HOOK)))
+    assert pipeline._hook_flow_problems == []
+    pipeline.store.close()
+
+    # Report mode does not rewrite for flow, so what the check found is kept.
+    pipeline = _pipeline(tmp_path / "report", script_review="report")
+    asyncio.run(pipeline._settle_hook(_Planner(CHAIN_HOOK, flow_problems=[FLOW_PROBLEM]),
+                                      _lesson(JUMPING_HOOK)))
+    assert pipeline._hook_flow_problems == [FLOW_PROBLEM]
+    pipeline.store.close()
+
+
+def test_review_flags_mark_a_delivered_video_for_review(tmp_path):
+    from src.pipeline_v2.models import RunResult, RunStatus
+
+    pipeline = _pipeline(tmp_path)
+    result = RunResult(run_id="r", run_directory=str(tmp_path), status=RunStatus.SUCCESS,
+                       final_video_path=str(tmp_path / "final.mp4"), message="Done.")
+    pipeline._flag_for_review(result, "hook_review_needed", "lesson",
+                              ["Opening hook: one break"], "The hook needs a look.")
+    assert result.delivery_status == "needs_review" and result.status == RunStatus.PARTIAL_SUCCESS
+    assert result.delivery_summary == ["Opening hook: one break"]
+    assert result.message == "Done. The hook needs a look."
+    assert len(_events(pipeline, "hook_review_needed")) == 1
+
+    untouched = RunResult(run_id="r", run_directory=str(tmp_path), status=RunStatus.SUCCESS,
+                          final_video_path=str(tmp_path / "final.mp4"))
+    pipeline._flag_for_review(untouched, "hook_review_needed", "lesson", [], "unused")
+    assert untouched.delivery_status is None and untouched.status == RunStatus.SUCCESS
     pipeline.store.close()

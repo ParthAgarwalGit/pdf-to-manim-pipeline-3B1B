@@ -37,6 +37,11 @@ THRESHOLDS: dict[str, float] = {
     "true_peak_max_dbtp": -1.0,
     "concat_drift_base_seconds": 0.25,
     "concat_drift_per_clip_seconds": 0.02,
+    # Every clip opens on a breath of quiet (narration lead-in 0.15 s, trimmed
+    # presenter takes 0.15 s) and ends on one (scene pause 2 s, presenter
+    # tail 0.4 s). Speech closer to a clip edge than this was clipped there.
+    "speech_lead_min_seconds": 0.04,
+    "speech_tail_min_seconds": 0.1,
 }
 
 # A frozen last frame longer than this is a high-severity finding.
@@ -95,6 +100,8 @@ class MediaProbes:
     loudness: Callable[[str], Optional[Loudness]] = media_probe.measure_loudness
     silences: Callable[..., Optional[list[tuple[float, float]]]] = media_probe.detect_silences
     normalize: Callable[..., bool] = media_probe.normalize_audio_track
+    # (quiet before the first speech, quiet after the last) of a clip, or None.
+    edges: Callable[[str], Optional[tuple[float, float]]] = media_probe.speech_edges
 
 
 def format_timestamp(seconds: float) -> str:
@@ -119,6 +126,7 @@ def check_scene(
         _check_narration_intact(composed, narration, limits),
         _check_narration_gaps(clip, composed, narration, probes, limits),
         _check_loudness(clip, probes, limits),
+        _check_speech_edges(clip, probes, limits),
     ]
 
 
@@ -319,6 +327,31 @@ def _check_narration_gaps(
     return DeliveryCheck(
         check="narration_gaps", passed=not gaps, severity="medium", message=message,
         measured={"silences": [[round(start, 2), round(end, 2)] for start, end in gaps]},
+    )
+
+
+def _check_speech_edges(clip: SceneClip, probes: MediaProbes, limits: dict[str, float]) -> DeliveryCheck:
+    """Speech must not touch a clip's first or last frame: a word there was clipped.
+
+    Catches a presenter take that ran out of clip time, a trim that cut into
+    the first word, and a narration file that starts or ends mid-word.
+    """
+    if clip.silent_narration:
+        return _not_applicable("speech_edges", "The narration is a silent placeholder.")
+    edges = probes.edges(str(clip.composed_path))
+    if edges is None:
+        return _not_applicable("speech_edges", "No speech could be told apart from the clip's background.")
+    lead, tail = edges
+    measured = {"lead_quiet_seconds": round(lead, 3), "tail_quiet_seconds": round(tail, 3)}
+    problems = []
+    if lead < limits["speech_lead_min_seconds"]:
+        problems.append("speech starts on the clip's first frame, so its first word may be clipped")
+    if tail < limits["speech_tail_min_seconds"]:
+        problems.append("speech runs to the clip's last frame, so its last word is cut off")
+    return DeliveryCheck(
+        check="speech_edges", passed=not problems, severity="high",
+        message=("The " + " and ".join(problems) + ".") if problems else "",
+        measured=measured,
     )
 
 

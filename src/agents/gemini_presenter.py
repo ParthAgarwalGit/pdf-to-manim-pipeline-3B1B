@@ -16,6 +16,9 @@ voice match by construction).
   so the same fictional lecturer appears throughout the video.
 - Each clip is transcribed (Whisper) and compared with the text it had to
   say; a clip that drifts is regenerated once and the closer take is kept.
+- A clip whose speech runs to its last frame was cut off mid-word: it is
+  regenerated once with more time, and if that take is cut off too the
+  line fails instead of reaching the video with its ending missing.
 - The persona is fictional and described in words: no real person's photo
   is used. Clips carry the "AI-generated presenter" overlay downstream.
 """
@@ -35,15 +38,25 @@ logger = logging.getLogger(__name__)
 
 OMNI_MODEL = "gemini-omni-1.2-flash"
 MIN_CLIP_SECONDS, MAX_CLIP_SECONDS = 3, 15
-CHUNK_SECONDS = 13.0          # target speech per clip, leaving room to breathe
-# Measured on real Omni clips: 2.8-3.2 words/s. Planning slower padded every
-# clip with seconds of dead air (now also trimmed, see trim_to_speech).
+# Measured on real Omni clips: 2.8-3.2 words/s on short lines. Long lines
+# (30-35 words) ran slower, and clips sized at 2.9 words/s plus one second
+# ended mid-word. Clips are sized for the slow case with spare time; the
+# extra padding is trimmed (see trim_to_speech).
 SPOKEN_WORDS_PER_SECOND = 2.9
+PLANNING_WORDS_PER_SECOND = 2.5
+CLIP_HEADROOM_SECONDS = 1.5
+# Speech per clip: a full chunk still fits the longest clip with its headroom.
+CHUNK_SECONDS = MAX_CLIP_SECONDS - CLIP_HEADROOM_SECONDS
 MAX_WORD_ERROR = 0.15
 REQUEST_TIMEOUT_MS = 240_000  # a 15 s clip takes ~60 s to generate
 # Silence around the speech in a generated clip is cut down to a breath.
-SILENCE_DB = -35
-LEAD_SECONDS, TAIL_SECONDS = 0.15, 0.3
+LEAD_SECONDS, TAIL_SECONDS = 0.15, 0.4
+FADE_IN_SECONDS, FADE_OUT_SECONDS = 0.1, 0.3
+# A take whose speech runs to its last frame was cut off mid-word. Measured
+# against the clip's own noise floor: Omni's silence is not digital silence,
+# and a fixed -35 dB threshold misread a noisy clip as speech to the end.
+CUT_OFF_QUIET_SECONDS = 0.15
+CUT_OFF_RETRY_EXTRA_SECONDS = 2
 DEFAULT_PERSONA = (
     "a friendly fictional university lecturer, a woman in her thirties with short dark hair "
     "and glasses, wearing a navy blazer over a plain gray t-shirt"
@@ -63,7 +76,7 @@ def split_for_clips(text: str, seconds_per_clip: float = CHUNK_SECONDS) -> List[
     longer than a chunk is cut at its commas.
     """
     text = (text or "").strip()
-    budget = seconds_per_clip * SPOKEN_WORDS_PER_SECOND
+    budget = seconds_per_clip * PLANNING_WORDS_PER_SECOND
     total = len(text.split())
     if total <= budget:
         return [text]
@@ -93,10 +106,33 @@ def split_for_clips(text: str, seconds_per_clip: float = CHUNK_SECONDS) -> List[
 
 def clip_seconds(text: str, target: Optional[float] = None) -> int:
     """Requested clip length: room for the words (and the TTS timing, if any)."""
-    needed = len(text.split()) / SPOKEN_WORDS_PER_SECOND
+    needed = len(text.split()) / PLANNING_WORDS_PER_SECOND
     if target:
         needed = max(needed, float(target))
-    return int(max(MIN_CLIP_SECONDS, min(MAX_CLIP_SECONDS, math.ceil(needed + 1.0))))
+    return int(max(MIN_CLIP_SECONDS, min(MAX_CLIP_SECONDS, math.ceil(needed + CLIP_HEADROOM_SECONDS))))
+
+
+class PresenterClipCutOff(RuntimeError):
+    """Every take of a line ended mid-speech; using one would cut the sentence."""
+
+
+def trailing_quiet_seconds(path: Path) -> Optional[float]:
+    """Quiet after the last speech in a clip, or None when no speech is found.
+
+    Speech is judged against the clip's own noise floor
+    (``media_probe.speech_edges``), so Omni's not-quite-silent padding is not
+    mistaken for speech running to the end.
+    """
+    from src.utils.media_probe import speech_edges
+
+    edges = speech_edges(str(path))
+    return None if edges is None else edges[1]
+
+
+def speech_cut_off(path: Path) -> bool:
+    """True when a raw (untrimmed) take's speech runs into its last frame."""
+    quiet = trailing_quiet_seconds(path)
+    return quiet is not None and quiet < CUT_OFF_QUIET_SECONDS
 
 
 def _ffmpeg(args: List[str]) -> None:
@@ -109,27 +145,23 @@ def _ffmpeg(args: List[str]) -> None:
 
 
 def speech_bounds(path: Path) -> Optional[Tuple[float, float, float]]:
-    """(speech start, speech end, clip length) from ffmpeg silencedetect, or None."""
-    from src.utils.media_probe import probe
+    """(speech start, speech end, clip length), or None when no speech is found.
+
+    Speech is judged against the clip's own noise floor
+    (``media_probe.speech_edges``), the measure the cut-off check and the
+    delivery gate use. A fixed -35 dB silence detector stopped at a faint
+    click in a clip's last frames and left 3.2 s of dead air in a lecture.
+    """
+    from src.utils.media_probe import probe, speech_edges
 
     info = probe(str(path))
     duration = float(info.duration) if info and info.duration else 0.0
     if duration <= 0:
         return None
-    result = subprocess.run(
-        [get_ffmpeg(), "-hide_banner", "-nostdin", "-i", str(path),
-         "-af", f"silencedetect=noise={SILENCE_DB}dB:d=0.3", "-f", "null", "-"],
-        capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL,
-    )
-    starts = [float(x) for x in re.findall(r"silence_start: (-?[\d.]+)", result.stderr)]
-    ends = [float(x) for x in re.findall(r"silence_end: ([\d.]+)", result.stderr)]
-    start, end = 0.0, duration
-    if starts and starts[0] <= 0.05 and ends:
-        start = ends[0]  # leading silence
-    if starts and starts[-1] > start:
-        last_end = ends[len(starts) - 1] if len(ends) >= len(starts) else duration
-        if last_end >= duration - 0.05:
-            end = starts[-1]  # trailing silence
+    edges = speech_edges(str(path))
+    if edges is None:
+        return None
+    start, end = edges[0], duration - edges[1]
     if end - start < 0.5:
         return None  # no speech found: leave the clip alone
     return start, end, duration
@@ -149,9 +181,22 @@ def trim_to_speech(path: Path) -> None:
     end = min(duration, speech_end + TAIL_SECONDS)
     if start < 0.1 and duration - end < 0.1:
         return
+    # The kept breath of room tone fades in and out instead of starting and
+    # stopping hard: joined to a quieter part, a noisy lead read as speech on
+    # the first frame to the delivery check. The fades stop short of the speech.
+    fade_in = min(FADE_IN_SECONDS, speech_start - start - 0.02)
+    fade_out = min(FADE_OUT_SECONDS, end - speech_end - 0.05)
+    length = end - start
+    audio = f"[0:a]atrim=start={start:.3f}:end={end:.3f},asetpts=PTS-STARTPTS"
+    if fade_in > 0.01:
+        audio += f",afade=t=in:st=0:d={fade_in:.3f}"
+    if fade_out > 0.01:
+        audio += f",afade=t=out:st={length - fade_out:.3f}:d={fade_out:.3f}"
     trimmed = path.with_name(f"{path.stem}_trimmed{path.suffix}")
     _ffmpeg([
-        "-i", str(path), "-ss", f"{start:.3f}", "-to", f"{end:.3f}",
+        "-i", str(path), "-filter_complex",
+        f"[0:v]trim=start={start:.3f}:end={end:.3f},setpts=PTS-STARTPTS[v];{audio}[a]",
+        "-map", "[v]", "-map", "[a]",
         "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
         str(trimmed),
     ])
@@ -218,6 +263,9 @@ class GeminiOmniPresenter:
         # Raw clips by what they say: a revision never pays twice for a line.
         self.cache_dir = Path(cache_dir) if cache_dir else None
         self.clips: List[Dict[str, Any]] = []
+        # Seconds of retakes the caller has paid for (None: one per clip). A
+        # retake that does not fit is not requested and the first take stands.
+        self.retake_seconds_left: Optional[float] = None
 
     def __repr__(self) -> str:  # never show the key
         return f"GeminiOmniPresenter(model={OMNI_MODEL!r})"
@@ -312,7 +360,9 @@ class GeminiOmniPresenter:
 
     def _clip(self, text: str, seconds: int, dest: Path) -> Path:
         cached = self._cache_path(text, seconds)
-        if cached is not None and cached.is_file():
+        # The cache holds raw takes, so one cut off mid-word (cached before
+        # this check existed) is recognised and replaced, never reused.
+        if cached is not None and cached.is_file() and not speech_cut_off(cached):
             dest.write_bytes(cached.read_bytes())
             self.clips.append({"seconds": seconds, "word_error": None, "attempt": 0, "cached": True})
         else:
@@ -326,8 +376,18 @@ class GeminiOmniPresenter:
         return dest
 
     def _generate(self, text: str, seconds: int, dest: Path) -> None:
-        best: Optional[Tuple[float, bytes]] = None
+        """At most two takes. A take cut off mid-word is redone with more time,
+        one that says something else with a stricter prompt; a complete take
+        always beats a cut-off one, and if every take is cut off this raises."""
+        best: Optional[Tuple[Tuple[bool, float], bytes]] = None
         for attempt in range(2):
+            retake = best is not None  # a retry after a failed request is not one
+            if retake and self.retake_seconds_left is not None:
+                if seconds > self.retake_seconds_left + 1e-9:
+                    logger.warning("No budget left for a %ss presenter retake; keeping the first take.",
+                                   seconds)
+                    break
+                self.retake_seconds_left -= seconds
             try:
                 data = self._request(text, seconds, strict=attempt > 0)
             except Exception as exc:
@@ -341,16 +401,26 @@ class GeminiOmniPresenter:
                 logger.warning("Presenter clip request failed (%s); retrying once.", str(exc)[:160])
                 continue
             dest.write_bytes(data)
+            cut_off = speech_cut_off(dest)
             error = self._word_error(text, dest)
-            score = error if error is not None else 0.0
+            score = (cut_off, error if error is not None else 0.0)
             if best is None or score < best[0]:
                 best = (score, data)
-            self.clips.append({"seconds": seconds, "word_error": error, "attempt": attempt + 1})
-            if error is None or error <= MAX_WORD_ERROR:
+            self.clips.append({"seconds": seconds, "word_error": error, "attempt": attempt + 1,
+                               "cut_off": cut_off})
+            if not cut_off and (error is None or error <= MAX_WORD_ERROR):
                 break
-            logger.warning("Presenter clip said something else (WER %.2f); regenerating once.", error)
+            if cut_off:
+                logger.warning("Presenter clip ended mid-speech in %ss; regenerating with more time.", seconds)
+                seconds = min(MAX_CLIP_SECONDS, seconds + CUT_OFF_RETRY_EXTRA_SECONDS)
+            else:
+                logger.warning("Presenter clip said something else (WER %.2f); regenerating once.", error)
         if best is None:
             raise RuntimeError("Gemini Omni returned no presenter clip.")
+        if best[0][0]:
+            raise PresenterClipCutOff(
+                f"Every presenter take of a {len(text.split())}-word line ended mid-speech."
+            )
         dest.write_bytes(best[1])
 
     def _capture_reference(self, clip: Path) -> None:

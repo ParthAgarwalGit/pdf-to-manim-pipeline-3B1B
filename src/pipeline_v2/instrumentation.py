@@ -33,6 +33,17 @@ class InstrumentationSummary:
     timing_scales: tuple[tuple[str, float], ...] = ()
     # Keys of timing_scales whose required scale was outside the caps.
     capped_beats: tuple[str, ...] = ()
+    # Formula colorings removed because they chose glyphs by position.
+    dropped_glyph_colors: tuple[str, ...] = ()
+
+
+# A formula colored by glyph position (eq[0][11:13].set_color(RED_C)) is
+# colored wrongly: TeX turns \hat{w}_F^T into more glyphs than its source
+# suggests, so the model's count drifts and the color lands one or two
+# characters off ("5" red, "2" white). Such statements are removed; the
+# prompt asks for formulas built from separately colored parts instead.
+_FORMULA_CLASSES = frozenset({"MathTex", "Tex", "SingleStringMathTex"})
+_COLOR_METHODS = frozenset({"set_color", "set_fill", "set_stroke", "set_color_by_gradient"})
 
 
 def instrument_scene_code(
@@ -57,6 +68,7 @@ def instrument_scene_code(
     scene_classes = _scene_classes(tree)
     if len(scene_classes) != 1:
         return InstrumentationSummary(clean, False, ())
+    dropped_colors = drop_glyph_colors(tree)
 
     target = scene_classes[0]
     target.name = class_name
@@ -136,6 +148,77 @@ def instrument_scene_code(
         tuple(injector.registered_names),
         tuple(timing_scales),
         tuple(capped_beats),
+        tuple(dropped_colors),
+    )
+
+
+def drop_glyph_colors(tree: ast.Module) -> list[str]:
+    """Remove statements that color a formula's glyphs by position; return them as source.
+
+    Only a standalone statement such as ``eq[0][3:5].set_color(RED_C)`` on a
+    name that is only ever assigned a MathTex/Tex is removed. Coloring a whole
+    part (``eq[2].set_color(...)``), anything inside an animation and any
+    other object's indexing are left alone. A block left empty gets ``pass``.
+    """
+    formulas = _formula_names(tree)
+    if not formulas:
+        return []
+    dropped: list[str] = []
+    for node in ast.walk(tree):
+        for field in ("body", "orelse", "finalbody"):
+            statements = getattr(node, field, None)
+            if not isinstance(statements, list) or not statements:
+                continue
+            if not all(isinstance(statement, ast.stmt) for statement in statements):
+                continue
+            kept = [statement for statement in statements if not _colors_glyphs(statement, formulas)]
+            if len(kept) != len(statements):
+                dropped.extend(
+                    ast.unparse(statement) for statement in statements if statement not in kept
+                )
+                setattr(node, field, kept or [ast.Pass()])
+    return dropped
+
+
+def _formula_names(tree: ast.AST) -> set[str]:
+    """Names whose every assignment is a MathTex/Tex (possibly with chained methods)."""
+    verdicts: dict[str, bool] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets, value = [node.target], node.value
+        else:
+            continue
+        for target in targets:
+            if isinstance(target, ast.Name):
+                verdicts[target.id] = verdicts.get(target.id, True) and _builds_formula(value)
+    return {name for name, is_formula in verdicts.items() if is_formula}
+
+
+def _builds_formula(value: ast.AST) -> bool:
+    node = value
+    while isinstance(node, ast.Call):
+        if isinstance(node.func, ast.Name):
+            return node.func.id in _FORMULA_CLASSES
+        if not isinstance(node.func, ast.Attribute):
+            return False
+        node = node.func.value  # MathTex(...).scale(0.8).next_to(...)
+    return False
+
+
+def _colors_glyphs(statement: ast.stmt, formulas: set[str]) -> bool:
+    if not isinstance(statement, ast.Expr) or not isinstance(statement.value, ast.Call):
+        return False
+    func = statement.value.func
+    if not isinstance(func, ast.Attribute) or func.attr not in _COLOR_METHODS:
+        return False
+    target = func.value
+    return (
+        isinstance(target, ast.Subscript)
+        and isinstance(target.value, ast.Subscript)
+        and isinstance(target.value.value, ast.Name)
+        and target.value.value.id in formulas
     )
 
 
