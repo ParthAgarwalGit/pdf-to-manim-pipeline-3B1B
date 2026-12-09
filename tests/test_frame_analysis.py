@@ -1,24 +1,19 @@
-"""Tests for frame-level visual QA (ADR-005).
+"""Frame-level checks on rendered previews (``src.utils.frame_analysis``).
 
-Pure-function tests use synthetic PIL images; reviewer-wiring tests
-monkeypatch keyframe extraction so no ffmpeg or real video is needed.
+Pure-function tests on synthetic PIL images: blank and static frames,
+frame differences, and ink hugging the frame border.
 """
 
 import numpy as np
-import pytest
 from PIL import Image
 
-from src.agents.video_quality_reviewer import VideoQualityReviewerAgent
 from src.utils.frame_analysis import (
     analyze_keyframes,
+    border_ink_fraction,
     mean_abs_diff,
     nonblank_fraction,
 )
 
-
-# ---------------------------------------------------------------------------
-# Synthetic frames
-# ---------------------------------------------------------------------------
 
 def black_frame(size=(64, 64)) -> Image.Image:
     return Image.new("RGB", size, (0, 0, 0))
@@ -38,9 +33,12 @@ def circle_frame(offset=0, size=(64, 64)) -> Image.Image:
     return Image.fromarray(arr)
 
 
-# ---------------------------------------------------------------------------
-# Pure functions
-# ---------------------------------------------------------------------------
+def _frame_with_block(x0, x1, y0, y1, size=(100, 100)):
+    arr = np.zeros((size[1], size[0], 3), dtype=np.uint8)
+    arr[:, :] = (20, 20, 20)  # dark background
+    arr[y0:y1, x0:x1] = (200, 200, 200)
+    return Image.fromarray(arr)
+
 
 class TestFrameFunctions:
     def test_black_frame_has_zero_nonblank_fraction(self):
@@ -94,82 +92,27 @@ class TestAnalyzeKeyframes:
         assert report.is_static is False
 
 
-# ---------------------------------------------------------------------------
-# Reviewer wiring
-# ---------------------------------------------------------------------------
+class TestBorderInk:
+    def test_centered_content_scores_near_zero(self):
+        frame = _frame_with_block(40, 60, 40, 60)
+        assert border_ink_fraction(frame) == 0.0
 
-class _FakeSceneResult:
-    def __init__(self, video_path: str, success: bool = True):
-        self.success = success
-        self.video_path = video_path
+    def test_edge_hugging_content_scores_high(self):
+        frame = _frame_with_block(96, 100, 20, 80)  # strip on the right edge
+        assert border_ink_fraction(frame) > 0.9
 
+    def test_empty_frame_scores_zero(self):
+        arr = np.zeros((50, 50, 3), dtype=np.uint8)
+        assert border_ink_fraction(Image.fromarray(arr)) == 0.0
 
-def _render_map(tmp_path, scene_id="scene_001"):
-    video = tmp_path / f"{scene_id}.mp4"
-    video.write_bytes(b"fake")
-    return {scene_id: _FakeSceneResult(str(video))}
+    def test_report_flags_clipped_frames(self):
+        clipped = _frame_with_block(96, 100, 10, 90)
+        centered = _frame_with_block(40, 60, 40, 60)
+        report = analyze_keyframes([centered, clipped, centered, clipped])
+        assert report.edge_clipped
+        assert report.edge_clipped_indices == [1, 3]
 
-
-class TestReviewRenderedFrames:
-    def test_blank_video_produces_critical_finding(self, tmp_path, monkeypatch):
-        agent = VideoQualityReviewerAgent()
-        monkeypatch.setattr(
-            agent, "_extract_keyframes",
-            lambda _path: [bg_frame() for _ in range(4)],
-        )
-        findings = agent._review_rendered_frames(_render_map(tmp_path))
-        assert any(
-            f.severity == "critical" and "empty" in f.issue.lower()
-            for f in findings
-        )
-        assert findings[0].scene_id == "scene_001"
-        assert findings[0].suspected_stage == "animation_generator"
-
-    def test_static_video_produces_static_finding(self, tmp_path, monkeypatch):
-        agent = VideoQualityReviewerAgent()
-        f = circle_frame()
-        monkeypatch.setattr(agent, "_extract_keyframes", lambda _p: [f, f, f, f])
-        findings = agent._review_rendered_frames(_render_map(tmp_path))
-        assert any("static" in fi.issue.lower() for fi in findings)
-
-    def test_animated_video_produces_no_findings(self, tmp_path, monkeypatch):
-        agent = VideoQualityReviewerAgent()
-        monkeypatch.setattr(
-            agent, "_extract_keyframes",
-            lambda _p: [circle_frame(offset=i * 10) for i in range(4)],
-        )
-        assert agent._review_rendered_frames(_render_map(tmp_path)) == []
-
-    def test_failed_or_missing_videos_are_skipped(self, tmp_path, monkeypatch):
-        agent = VideoQualityReviewerAgent()
-        called = []
-        monkeypatch.setattr(
-            agent, "_extract_keyframes",
-            lambda p: called.append(p) or [],
-        )
-        render_map = {
-            "scene_fail": _FakeSceneResult(str(tmp_path / "x.mp4"), success=False),
-            "scene_gone": _FakeSceneResult(str(tmp_path / "missing.mp4")),
-        }
-        assert agent._review_rendered_frames(render_map) == []
-        assert called == []  # neither scene reached extraction
-
-    def test_extraction_failure_degrades_gracefully(self, tmp_path, monkeypatch):
-        """No ffmpeg / broken file => no findings, no crash."""
-        agent = VideoQualityReviewerAgent()
-        monkeypatch.setattr(agent, "_get_media_duration", lambda _p: 5.0)
-        monkeypatch.setattr(
-            "src.agents.video_quality_reviewer.get_ffmpeg",
-            lambda: (_ for _ in ()).throw(RuntimeError("ffmpeg not found")),
-        )
-        frames = agent._extract_keyframes(str(tmp_path / "whatever.mp4"))
-        assert frames == []
-
-    def test_zero_duration_video_skips_extraction(self, tmp_path, monkeypatch):
-        agent = VideoQualityReviewerAgent()
-        monkeypatch.setattr(agent, "_get_media_duration", lambda _p: -1.0)
-        assert agent._extract_keyframes(str(tmp_path / "v.mp4")) == []
-
-
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
+    def test_report_clean_for_centered_frames(self):
+        frames = [_frame_with_block(30 + i, 60 + i, 40, 60) for i in range(4)]
+        report = analyze_keyframes(frames)
+        assert not report.edge_clipped

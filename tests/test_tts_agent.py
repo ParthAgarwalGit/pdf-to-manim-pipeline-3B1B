@@ -11,7 +11,7 @@ Tests cover:
 """
 
 import os
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -370,53 +370,3 @@ class TestLongNarrationGeneration:
             assert len(call.kwargs["input"]) <= 4000
         # ffmpeg concat was invoked at some point
         assert any("concat" in c for c in all_calls), f"No concat call in {all_calls!r}"
-
-
-# ---------------------------------------------------------------------------
-# Structured logging in orchestrator wrapper
-# ---------------------------------------------------------------------------
-
-class TestStructuredLoggingWrapper:
-    """The orchestrator's TTS branch must emit agent_start / agent_complete
-    events so failures show up in pipeline.log."""
-
-    def test_run_tts_generation_logged_emits_start_and_complete(self, tmp_path):
-        from src.orchestrator.pipeline import Orchestrator, PipelineConfig
-
-        orch = Orchestrator(config=PipelineConfig(enable_tts=True, enable_render=False))
-        orch._quality_reports = {}
-
-        # Stub TTS agent to return one success + one failure
-        ok = TTSOutput(audio_file_path=str(tmp_path / "s1.mp3"), duration_seconds=5.0,
-                       scene_id="s1", cost_usd=0.01)
-        bad = TTSError(scene_id="s2", error="some api error")
-        orch.tts_agent = MagicMock()
-        orch.tts_agent.process_all_scenes.return_value = [ok, bad]
-
-        # Build a fake storyboard with two scenes
-        storyboard = MagicMock()
-        scene1 = MagicMock(scene_id="s1", narration="n1")
-        scene2 = MagicMock(scene_id="s2", narration="n2")
-        storyboard.scenes = [scene1, scene2]
-
-        # Fake manifest with output dir
-        manifest = MagicMock()
-        manifest.output_directory = str(tmp_path)
-
-        # Spy on the structured logger
-        spy_logger = MagicMock()
-
-        orch._run_tts_generation_logged(storyboard, manifest, spy_logger)
-
-        spy_logger.log_agent_start.assert_called_once()
-        spy_logger.log_agent_complete.assert_called_once()
-        # status reflects partial failure (1 ok + 1 failed)
-        call = spy_logger.log_agent_complete.call_args
-        status = call.kwargs.get("status")
-        if status is None and len(call.args) > 3:
-            status = call.args[3]
-        assert status == "PARTIAL", f"expected PARTIAL, got {status!r}"
-        # quality report captured the failure
-        assert "tts" in orch._quality_reports
-        assert orch._quality_reports["tts"]["failed"] == 1
-        assert orch._quality_reports["tts"]["succeeded"] == 1

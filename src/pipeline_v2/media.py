@@ -7,7 +7,7 @@ import math
 import subprocess
 from collections import Counter
 from pathlib import Path
-from typing import Optional, Protocol
+from typing import Optional
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -19,7 +19,6 @@ except ImportError:  # pragma: no cover
 from src.utils import media_probe
 from src.utils.ffmpeg_finder import get_ffmpeg, get_ffprobe
 
-from .models import TimelineSegment
 
 # Delivery loudness (EBU R128 speech convention) and one sample rate everywhere.
 NARRATION_FILTER = "loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000"
@@ -55,10 +54,6 @@ def speech_level_filter(source: Path) -> str:
         f"alimiter=limit={SPEECH_LIMIT}:level=disabled:attack=5:release=50,"
         "aresample=48000"
     )
-
-
-class SegmentRenderer(Protocol):
-    def render(self, segment: TimelineSegment, output_path: Path) -> Path: ...
 
 
 def compose_scene(video: Path, audio: Path, output: Path) -> Path:

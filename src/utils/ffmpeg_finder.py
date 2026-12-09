@@ -15,7 +15,6 @@ Usage:
 import logging
 import os
 import shutil
-import subprocess
 import sys
 from functools import lru_cache
 from pathlib import Path
@@ -50,19 +49,6 @@ def get_ffprobe() -> str:
         logger.warning("ffprobe not found — duration detection will be unavailable")
         path = "ffprobe"
     return path
-
-
-def ffmpeg_available() -> bool:
-    """Quick check: can we call ffmpeg at all?"""
-    try:
-        ffmpeg = get_ffmpeg()
-        r = subprocess.run(
-            [ffmpeg, "-version"],
-            capture_output=True, text=True, timeout=10,
-        )
-        return r.returncode == 0
-    except Exception:
-        return False
 
 
 # ------------------------------------------------------------------

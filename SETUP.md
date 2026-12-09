@@ -1,263 +1,48 @@
-# PDF to Manim Pipeline - Setup Guide
+# Setup and Usage Guide
 
-## Overview
+`pdf2manim` turns lecture notes (a PDF) into a narrated, animated explainer video: Manim
+animations, Gemini narration and, optionally, an on-camera presenter between scenes. This
+guide covers installing it, the keys it needs, making a video, and what to do with a run
+afterwards.
 
-This guide will help you set up and run the PDF-to-Manim pipeline. The V2 pipeline (`pdf2manim convert`) calls real Gemini models when `GEMINI_API_KEY` is set; without it, every stage uses a deterministic local fallback (silent timing audio, a rule-based lesson and scaffold code) so the full flow still runs offline. `--strict-keys` turns a missing key into an error instead.
+## 1. Install
 
-## Current Status
+You need:
 
-✅ **Fully Functional (Mock Mode)**
-- Full CLI and pipeline flow available for local development
-- Complete pipeline orchestration
-- File validation and processing
-- Scene generation and persistence
-- Automated tests and coverage reports available through pytest
-
-⚠️ **Requires API Setup (Production Mode)**
-- Vision+OCR Agent: Needs multimodal vision API (GPT-4 Vision, Claude 3 Opus, or Mathpix)
-- Script Architect: Needs LLM API for storyboard generation
-- Animation Generator: Needs code generation API
-
-## Quick Start (Mock Mode)
-
-### 1. Prerequisites
-
-- **Python 3.10+** installed
-- **Git** installed (for version control)
-- **pip** package manager
-
-### 2. Installation
+- **Python 3.10, 3.11 or 3.12**
+- **FFmpeg** on your `PATH` (rendering, joining and audio checks)
+- **A LaTeX distribution** for formulas: MiKTeX (Windows), MacTeX (macOS) or TeX Live (Linux)
+- On Linux, Manim's system libraries: `sudo apt-get install pkg-config libcairo2-dev libpango1.0-dev ffmpeg`
 
 ```bash
-# Clone or navigate to the project directory
-cd path/to/pdf-to-manim-pipeline
-
-# Install package with development tools
 pip install -e ".[dev]"
-
-# Verify the CLI is installed
 pdf2manim --help
 ```
 
-### 3. Run Tests
+## 2. API keys
+
+Copy `keys.example.env` to `keys.env` (git-ignored) in the project root. The CLI loads it
+automatically.
+
+| Key | Needed for |
+|---|---|
+| `GEMINI_API_KEY` | Every paid stage: OCR of hard pages, lesson plan, narration and its review, Manim code generation and repair, the frame-by-frame visual check, narration audio (Gemini TTS) and the Gemini presenter |
+| `GEMINI_TTS_RPM` | Optional. Gemini TTS requests per minute (default 10, the Tier 1 quota). Narration is one request per beat |
+| `OPENAI_API_KEY` | Only `--tts-provider openai`, or `pdf2manim eval` runs that compare OpenAI models |
+| `ANTHROPIC_API_KEY` | Only `pdf2manim eval` runs that compare Claude models |
+| `DID_API_KEY` | Only `--presenter d-id` (a consented avatar of a real professor) |
+
+Model ids live in `src/pipeline_v2/model_config.py`. Without a key each stage falls back to a
+deterministic local stand-in (a rule-based lesson, scaffold code, silent timing audio), so the
+whole flow still runs offline; `--strict-keys` turns a missing key into an error instead.
+
+## 3. Make a video
 
 ```bash
-# Run all tests
-python -m pytest
-
-# Run with coverage report
-python -m pytest --cov-report=html
-
-# Run specific test suite
-python -m pytest tests/test_orchestrator.py -v
+pdf2manim convert notes.pdf --mode deep -q high --presenter gemini --approve-bridges
 ```
 
-### 4. Process a PDF (Mock Mode)
-
-```python
-# example_usage.py
-from src.orchestrator.pipeline import Orchestrator, PipelineConfig
-
-# Create orchestrator with configuration
-config = PipelineConfig(
-    verbosity="medium",
-    depth="intermediate",
-    audience="undergraduate",
-    base_output_dir="output"
-)
-
-orchestrator = Orchestrator(config=config)
-
-# Process a PDF file
-manifest = orchestrator.run_pipeline(
-    pdf_file_path="path/to/your/document.pdf",
-    event_source="local"
-)
-
-print(f"Pipeline completed with status: {manifest.status}")
-print(f"Output directory: {manifest.output_directory}")
-print(f"Generated {manifest.successful_scenes} scenes")
-```
-
-## Production Setup (Real LLM Integration)
-
-### Required API key
-
-V2 needs one key: `GEMINI_API_KEY`, created in Google AI Studio. Copy `keys.example.env` to
-`keys.env` (or `.env`) in the project root; the CLI loads it automatically:
-
-```bash
-# keys.env
-GEMINI_API_KEY=...
-```
-
-That key drives every paid stage. The model ids live in `src/pipeline_v2/model_config.py`:
-
-| Stage | Constant | Model |
-|---|---|---|
-| Lesson, narration, narration review, brief interpretation | `TEXT_MODEL` | `gemini-4-argon` |
-| Low-confidence page OCR (vision) | `OCR_MODEL` | `gemini-4-argon` |
-| Manim generation, revision and screenshot-guided repair | `CODE_MODEL` | `gemini-4-argon` |
-| Narration audio (Gemini TTS, default voice `Sulafat`) | `TTS_MODEL` | `gemini-3.8-flash-tts` |
-| On-camera presenter | `PRESENTER_MODEL` | `gemini-omni-1.2-flash` |
-
-Narration is recorded one beat per Gemini TTS request, so each beat's timing is measured
-exactly. Gemini TTS has a small per-minute request quota (10 per model on Tier 1); every
-request waits for a slot and a rate-limited request waits the delay the API asks for. On a
-higher tier, set `GEMINI_TTS_RPM` in `keys.env` to your quota to record faster.
-
-### Optional keys
-
-```bash
-# keys.env
-OPENAI_API_KEY=...       # only for --tts-provider openai, or the legacy V1 pipeline
-DID_API_KEY=...          # legacy D-ID talking-professor backend
-ANTHROPIC_API_KEY=...    # legacy V1 only; V2 does not use Claude
-
-# Optional: AWS S3 for cloud storage triggers
-AWS_ACCESS_KEY_ID=...
-AWS_SECRET_ACCESS_KEY=...
-AWS_REGION=us-east-1
-S3_BUCKET_NAME=pdf-uploads
-```
-
-### Optional: D-ID Talking-Professor Backend
-
-`--render-backend did-avatar` renders each scene as a D-ID talking-avatar
-clip instead of a Manim animation. Add the key to `keys.env` (loaded by the
-CLI like the other keys; never commit it):
-
-```bash
-# keys.env
-DID_API_KEY=...          # D_ID_API_KEY is accepted as a legacy alias
-```
-
-Then run, with a public HTTPS portrait of a **fictional or licensed** avatar
-(D-ID's sample presenters qualify; never a real person's photo without consent):
-
-```bash
-pdf2manim convert notes.pdf --render-backend did-avatar \
-  --avatar-image-url https://d-id-public-bucket.s3.us-west-2.amazonaws.com/alice.jpg \
-  --target-minutes 2 --max-avatar-seconds 180 --strict
-```
-
-In this mode D-ID speaks the scene narration with its own native (stock)
-voice, so the pipeline **skips TTS** (no OpenAI TTS call) and Manim. Clips
-are written to `<run>/avatar/`, concatenated into
-`final_with_narration.mp4`, and summarized in the redacted `did_avatar.json`.
-Polling defaults (5 s interval, 120 polls, 60 s request timeout) are
-`PipelineConfig.did_*` settings.
-
-`--render-backend hybrid` combines both: Manim scenes for visualization, the
-D-ID presenter (lip-synced to the pipeline's TTS narration) for explanation,
-and split screens for concept introductions. It needs `DID_API_KEY`, an
-`OPENAI_API_KEY` (TTS, frame director, comprehension verifier) and the usual
-codegen key; see the README's Hybrid section.
-
-### Update Agent Implementations
-
-To enable real LLM calls, you'll need to update these files:
-
-1. **`src/agents/vision_ocr.py`** - Replace mock OCR with real API calls
-2. **`src/agents/script_architect.py`** - Replace mock storyboard generation with LLM
-3. **`src/agents/animation_generator.py`** - Replace mock code generation with LLM
-
-Example for Vision+OCR Agent:
-
-```python
-# In src/agents/vision_ocr.py
-import openai
-import os
-
-class VisionOCRAgent(Agent):
-    def __init__(self):
-        self.api_key = os.getenv("OPENAI_API_KEY")
-        openai.api_key = self.api_key
-    
-    def _extract_diagram_description(self, image_data):
-        # Real API call instead of mock
-        response = openai.ChatCompletion.create(
-            model="gpt-4-vision-preview",
-            messages=[{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "Describe this diagram in detail:"},
-                    {"type": "image_url", "image_url": {"url": image_data}}
-                ]
-            }],
-            temperature=0  # Deterministic
-        )
-        return response.choices[0].message.content
-```
-
-## Optional Dependencies
-
-### For Full Manim Rendering
-
-If you want to render the generated animations:
-
-```bash
-# Install Manim Community Edition
-pip install manim
-
-# Install LaTeX (required for math rendering)
-# Ubuntu/Debian:
-sudo apt-get install texlive-full
-
-# macOS:
-brew install --cask mactex
-
-# Windows:
-# Download and install MiKTeX from https://miktex.org/
-
-# Install FFmpeg (required for video rendering)
-# Ubuntu/Debian:
-sudo apt-get install ffmpeg
-
-# macOS:
-brew install ffmpeg
-
-# Windows:
-# Download from https://ffmpeg.org/
-```
-
-### For Cloud Storage Integration
-
-```bash
-# AWS S3
-pip install boto3
-
-# Google Cloud Storage
-pip install google-cloud-storage
-
-# Azure Blob Storage
-pip install azure-storage-blob
-```
-
-## Project Structure
-
-```
-pdf-to-manim-pipeline/
-├── src/                    # Source code
-│   ├── agents/            # 8 agent implementations
-│   ├── schemas/           # Pydantic data models
-│   ├── orchestrator/      # Pipeline orchestration
-│   └── utils/             # Shared utilities
-├── tests/                 # Test suite (358 tests)
-├── docs/                  # Documentation
-├── output/                # Generated animations (runtime)
-├── pyproject.toml        # Packaging, CLI, pytest, and lint configuration
-├── requirements.txt      # Runtime dependency fallback
-├── README.md             # Project overview
-└── SETUP.md              # This file
-```
-
-## Running the Pipeline
-
-### Choosing a mode
-
-`pdf2manim convert` makes one of two videos. Pass `--mode`, or run it in a terminal without
-`--mode` and it asks at the start:
+Pick the video with `--mode` (in a terminal without `--mode`, the CLI asks):
 
 | Mode | Label | What you get |
 |---|---|---|
@@ -266,199 +51,127 @@ pdf-to-manim-pipeline/
 
 `--max-cost`, `--max-scenes` and `--max-presenter-seconds` override the mode's defaults.
 
-```bash
-pdf2manim convert notes.pdf --mode deep -q high --presenter gemini --approve-bridges
-```
-
-### Command Line Interface
+Other useful options (see `pdf2manim convert --help` for all of them):
 
 ```bash
-# Process a single PDF
-pdf2manim convert document.pdf \
-    --verbosity high \
-    --depth advanced \
-    --audience graduate \
-    --output-dir ./output
-
-# Generate planning artifacts only
-pdf2manim convert document.pdf --dry-run
-
-# Estimate cost before a full run
-pdf2manim cost document.pdf
+pdf2manim convert notes.pdf --dry-run              # plan and narrate only; no audio or rendering
+pdf2manim convert notes.pdf --target-minutes 8     # set the narration length
+pdf2manim convert notes.pdf --brief brief.txt      # a professor's free-text instructions
+pdf2manim convert notes.pdf -q low --no-visual-qa  # a quick, cheap draft
+pdf2manim convert notes.pdf --strict               # withhold the video if a required check fails
 ```
 
-### Python API
+`--quality low|medium|high` sets the render resolution (480p15, 720p30, 1080p60).
 
-```python
-from src.orchestrator.pipeline import Orchestrator, PipelineConfig
+## 4. The presenter
 
-# Configure pipeline
-config = PipelineConfig(
-    verbosity="high",          # low/medium/high
-    depth="advanced",          # introductory/intermediate/advanced
-    audience="graduate",       # high-school/undergraduate/graduate
-    base_output_dir="output",
-    enable_ocr_debug=True      # Save OCR output for debugging
-)
+With `--presenter gemini` an on-camera lecturer appears between scenes: it says the opening
+hook, and in an in-depth lecture it introduces each new chapter and each hard step (a
+derivation, or a connection to earlier results) by linking it to what came before or saying
+what the new idea is for. It speaks in the narration's voice and is a fictional person
+described in words, labelled "AI-generated presenter".
 
-# Create orchestrator
-orchestrator = Orchestrator(config=config)
+- Bridges are proposed in `<run>/presenter/bridges.json` and rendered only once approved:
+  pass `--approve-bridges`, or review them with `pdf2manim bridges RUN_DIR --approve all`
+  (or `--approve bridge_003`, `--reject bridge_005`) and then `pdf2manim resume RUN_DIR`.
+- When `--max-presenter-seconds` cannot fit every bridge, the opening, then chapter intros,
+  then hard steps render first. Their cost is set aside when the run starts, so the optional
+  visual checks can never spend the presenter's money, and a retake of one clip only spends
+  what the bridges after it do not need.
+- A bridge that cannot be rendered is listed in `presenter/render.json` and marks the run
+  for review; an opening that fails becomes a title card read in the narration's voice.
 
-# Process PDF
-try:
-    manifest = orchestrator.run_pipeline(
-        pdf_file_path="document.pdf",
-        event_source="local"
-    )
-    
-    print(f"✅ Success! Generated {manifest.successful_scenes} scenes")
-    print(f"📁 Output: {manifest.output_directory}")
-    
-    # Render animations with Manim
-    for file in manifest.files:
-        if file.type == "animation_code":
-            print(f"🎬 Render: manim -pql {file.path}")
-            
-except Exception as e:
-    print(f"❌ Pipeline failed: {e}")
-```
+`--presenter d-id` shows a consented avatar of a real professor instead. It needs a profile
+with their signed consent and the vendor's identity verification (`--profile profile.json`),
+a public HTTPS portrait (`--avatar-image-url`) and `DID_API_KEY`; the checks run before any
+call is made.
 
-## Rendering Generated Animations
+## 5. After a run
 
-After the pipeline generates scene files:
+Each run gets its own directory, `OUTPUT_DIR/<document>/<timestamp>/`:
+
+| File | What it holds |
+|---|---|
+| `final.mp4` | The video |
+| `report.html` | A readable report: scenes, checks, costs |
+| `storyboard.md`, `storyboard.json` | The lesson plan and narration |
+| `delivery_report.json` | Sync, loudness and clipped-speech checks for every clip |
+| `visual_review.json` | Visual defects repair could not clear (only when there are some) |
+| `presenter/` | Bridges, their render record and clips |
+| `costs.json`, `pipeline.log`, `events.jsonl` | Spending, the log and every event |
+| `run.db` | The checkpoint store that makes `resume` cheap |
 
 ```bash
-# Navigate to output directory
-cd output/document_name/2024-01-15T10-30-00/
-
-# Render a single scene (preview quality, low resolution)
-manim -pql scene_001.py Scene_001
-
-# Render high quality
-manim -pqh scene_001.py Scene_001
-
-# Render all scenes
-for file in scene_*.py; do
-    scene_class=$(basename "$file" .py | sed 's/scene_/Scene_/')
-    manim -pql "$file" "$scene_class"
-done
+pdf2manim status RUN_DIR                       # status and cost
+pdf2manim report RUN_DIR                       # path to report.html
+pdf2manim resume RUN_DIR [--max-cost 25]       # continue an interrupted or budget-paused run
+pdf2manim retry-scenes RUN_DIR scene_04 scene_07
+pdf2manim revise RUN_DIR --edit scene_03_b02="New narration for this beat" --dry-run
+pdf2manim revise RUN_DIR --fix-visual scene_05="Move the label left of the curve"
 ```
 
-## Troubleshooting
+`resume` repeats no successful work. `revise` rebuilds only the scenes an edit affects and
+shows the cost first. A run that would pass its budget pauses instead of failing; resume it
+with a higher `--max-cost`.
 
-### Common Issues
+## 6. What the pipeline checks
 
-**1. Import Errors**
-```bash
-# Ensure you're in the project root
-cd path/to/pdf-to-manim-pipeline
+A run is marked **needs review** (rather than silently shipping a flaw) when a check fails:
 
-# Install in development mode
-pip install -e .
-```
+- **Script**: the opening hook is checked sentence by sentence for a first-time listener and
+  rewritten (up to three times) until it follows; a hook that still does not follow is
+  reported. The narration is reviewed for flow, undefined terms and voice.
+- **Code**: generated Manim is statically checked for unsafe calls before it runs, and any
+  formula colouring that picks characters by position is removed (TeX glyph counts drift
+  from the source, so the colour would land on the wrong characters).
+- **Render**: every preview is traced for text overlaps, objects leaving the frame and
+  formula parts drawn in two colours, then watched frame by frame by a vision model;
+  confirmed defects go to repair, then one redesign. A scene that does not render is
+  repaired against each new error (a slow render names its slowest animation), then
+  redesigned; a failed full-quality render is tried once more, then the scene uses its
+  preview. A static page of the notes is the last resort.
+- **Delivery**: every clip is checked for audio/video sync, loudness, long silences and
+  speech that touches a clip's first or last frame; the final video for drift.
+- **Presenter**: every planned bridge must reach the screen.
 
-**2. API Rate Limits**
-- The pipeline uses exponential backoff for retries
-- Adjust `max_attempts` in retry policies if needed
-- Consider caching LLM responses
+## 7. Render sandbox
 
-**3. PDF Validation Failures**
-- Ensure PDF is valid (not corrupted)
-- Check file size (100KB - 50MB)
-- Verify PDF has proper header/trailer
-
-**4. Test Failures**
-```bash
-# Run tests with verbose output
-pytest -vv
-
-# Run specific failing test
-pytest tests/test_determinism.py::test_name -vv
-
-# Skip property-based tests (they can be slow)
-pytest -k "not property"
-```
-
-## Development Workflow
-
-### Running Tests During Development
+Generated Manim code always runs in a scratch directory with secret-looking environment
+variables removed. For full isolation, build the image and render in a networkless,
+resource-limited container:
 
 ```bash
-# Watch mode (requires pytest-watch)
-pip install pytest-watch
-ptw
-
-# Run tests on file change
-pytest --looponfail
-
-# Generate coverage report
-pytest --cov=src --cov-report=html
-open htmlcov/index.html
+docker build -t pdf2manim:latest .
+pdf2manim convert notes.pdf --render-sandbox docker
 ```
 
-### Adding New Features
+## 8. Tests
 
-1. Update requirements in `.kiro/specs/pdf-to-manim-pipeline/requirements.md`
-2. Update design in `.kiro/specs/pdf-to-manim-pipeline/design.md`
-3. Add tasks to `.kiro/specs/pdf-to-manim-pipeline/tasks.md`
-4. Implement feature with tests
-5. Run full test suite
+```bash
+python -m pytest              # the hermetic suite: no keys, no network, no paid calls
+python -m pytest -m live_api  # tests against real providers (needs keys, costs money)
+ruff check src tests app.py
+```
 
-## Performance Considerations
+## 9. Project layout
 
-### Current Performance (Mock Mode)
-- **Ingestion**: < 1 second
-- **Validation**: < 1 second
-- **Vision+OCR**: < 1 second (mock)
-- **Script Architect**: < 1 second (mock)
-- **Scene Controller**: < 1 second per scene
-- **Persistence**: < 1 second
+```
+src/
+  cli.py              pdf2manim commands
+  pipeline_v2/        the pipeline: planning, narration, code generation, rendering,
+                      visual QA, presenter, delivery checks, run store and reports
+  agents/             provider clients: Gemini presenter, D-ID, OpenAI TTS, brief reader
+  prompts/            presenter bridge prompts and shared spoken-text cleanup
+  manim_verifier/     static safety checks for generated Manim
+  evaluation/         `pdf2manim eval`: frozen scene benchmarks for comparing models
+  schemas/            professor directives and profiles
+  utils/              media probing, render sandbox, frame analysis, helpers
+tests/                the test suite
+evals/benchmarks/     frozen evaluation cases
+app.py                Gradio web demo (`pip install -e ".[demo]"`, then `python app.py`)
+Dockerfile            image for the render sandbox and the demo
+```
 
-### Expected Performance (Production Mode)
-- **Vision+OCR**: 30 seconds per page (API calls)
-- **Script Architect**: 2 minutes for 20-page PDF
-- **Animation Generator**: 10 seconds per scene
-- **Total**: ~10 minutes for 10-page PDF with 20 scenes
-
-### Optimization Tips
-- Enable caching for LLM responses
-- Process pages in parallel (Vision+OCR)
-- Use faster models for simple content
-- Batch API requests where possible
-
-## Cost Estimates (Production Mode)
-
-### OpenAI GPT-4 Vision
-- **Vision+OCR**: ~$0.01 per page
-- **Script Architect**: ~$0.05 per PDF
-- **Animation Generator**: ~$0.02 per scene
-- **Total**: ~$0.50 for 10-page PDF with 20 scenes
-
-### Anthropic Claude 3 Opus
-- **Similar pricing structure**
-- **Slightly lower costs for text-only operations**
-
-## Next Steps
-
-1. ✅ **Test the mock pipeline** - Run tests to verify everything works
-2. 🔑 **Get API keys** - Sign up for OpenAI or Anthropic
-3. 🔧 **Update agents** - Replace mock implementations with real API calls
-4. 📄 **Test with real PDFs** - Process actual academic documents
-5. 🎬 **Render animations** - Use Manim to create videos
-6. 🚀 **Deploy** - Set up cloud storage triggers for production
-
-## Support
-
-For issues or questions:
-- Check the test suite for examples: `tests/`
-- Review agent implementations: `src/agents/`
-- Read the design document: `.kiro/specs/pdf-to-manim-pipeline/design.md`
-- Check determinism documentation: `docs/determinism.md`
-
-## License
-
-[Add your license here]
-
-## Contributors
-
-[Add contributors here]
+More: [README.md](README.md) for an overview, [docs/troubleshooting.md](docs/troubleshooting.md)
+for common problems, [docs/amd-deployment.md](docs/amd-deployment.md) for running on AMD
+Developer Cloud.
