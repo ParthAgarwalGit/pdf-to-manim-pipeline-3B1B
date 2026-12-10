@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import subprocess
+import time
 from collections import Counter
 from pathlib import Path
 from typing import Optional
@@ -32,6 +34,40 @@ _AUDIO_ARGS = ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
 _VIDEO_ARGS = ["-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p"]
 # Windows caps a command line near 32k characters; long graphs go to a file.
 _INLINE_FILTER_LIMIT = 6000
+# The join's time limit catches a hung ffmpeg; it must not cap a long video.
+# Re-encoding 26 minutes of 1080p60 on a power-throttled, shared machine ran
+# at 0.45x real time (Dec 2026), so the limit grows with the joined length.
+JOIN_TIMEOUT_FLOOR_SECONDS = 900
+JOIN_SECONDS_PER_VIDEO_SECOND = 4.0
+
+# How ffmpeg, Manim's LaTeX step and Python report that the machine ran out of
+# memory. Such a failure says nothing about the command or the scene code. On
+# 24 Nov 2026 Windows ran short of virtual memory for about half an hour while
+# a deep lecture rendered: LaTeX died without a log, Manim raised MemoryError,
+# x264 failed to malloc, and eight of 14 scenes lost their animation. The same
+# code had rendered minutes earlier.
+RESOURCE_FAILURE_MARKERS = (
+    "malloc of size",  # x264 and ffmpeg allocators
+    "cannot allocate memory",  # ENOMEM
+    "out of memory",
+    "memoryerror",  # Python, inside Manim
+    "unable to allocate",  # numpy's MemoryError message
+    "paging file is too small",  # Windows ERROR_COMMITMENT_LIMIT
+    "failed but did not produce a log file",  # Manim: LaTeX died before writing a log
+)
+# Waits before running again a command that failed for want of memory.
+RESOURCE_RETRY_PAUSES = (20.0, 60.0)
+_ERROR_LINE = re.compile(r"error|failed|cannot|unable|invalid", re.IGNORECASE)
+
+
+def resource_exhausted(output: str) -> bool:
+    """True when a command's output shows it ran out of memory."""
+    text = (output or "").lower()
+    return any(marker in text for marker in RESOURCE_FAILURE_MARKERS)
+
+
+def _pause(seconds: float) -> None:
+    time.sleep(seconds)
 
 
 def speech_level_filter(source: Path) -> str:
@@ -149,9 +185,11 @@ def concatenate(
     width, height = _even(width or 1280), _even(height or 720)
     rate = f"{fps or 30.0:g}"
     chains: list[str] = []
+    joined_seconds = 0.0
     for index, info in enumerate(infos):
         video_seconds = info.video.duration or info.duration or 0.0
         audio_seconds = (info.audio.duration or 0.0) if info.audio is not None else 0.0
+        joined_seconds += max(video_seconds, audio_seconds)
         # The concat filter gives each segment the longer of its two streams;
         # a picture shorter than its sound would leave a timestamp gap and make
         # the joined file variable-rate. Hold the last frame for the difference.
@@ -187,15 +225,18 @@ def concatenate(
         "-map", "[v]", "-map", "[a]", "-r", rate, *_VIDEO_ARGS, *_AUDIO_ARGS,
         "-movflags", "+faststart", str(output),
     ]
+    timeout = max(
+        JOIN_TIMEOUT_FLOOR_SECONDS, math.ceil(joined_seconds * JOIN_SECONDS_PER_VIDEO_SECOND)
+    )
     if len(graph) <= _INLINE_FILTER_LIMIT:
-        _run([get_ffmpeg(), "-y", *inputs, "-filter_complex", graph, *encode], 900, "final concatenation")
+        _run([get_ffmpeg(), "-y", *inputs, "-filter_complex", graph, *encode], timeout, "final concatenation")
         return output.resolve()
     script = output.parent / "concat_filter.txt"
     script.write_text(graph, encoding="utf-8")
     try:
         _run(
             [get_ffmpeg(), "-y", *inputs, "-/filter_complex", str(script), *encode],
-            900, "final concatenation",
+            timeout, "final concatenation",
         )
     except RuntimeError as exc:
         # ffmpeg before 7 has no "-/option" file syntax, only the script
@@ -204,7 +245,7 @@ def concatenate(
             raise
         _run(
             [get_ffmpeg(), "-y", *inputs, "-filter_complex_script", str(script), *encode],
-            900, "final concatenation",
+            timeout, "final concatenation",
         )
     return output.resolve()
 
@@ -253,9 +294,33 @@ def inspect_av(path: Path) -> dict:
 
 
 def _run(command: list[str], timeout: int, label: str) -> None:
-    result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
-    if result.returncode != 0:
-        raise RuntimeError(f"{label} failed: {(result.stderr or result.stdout)[-1600:]}")
+    """Run an ffmpeg command; one that ran out of memory waits and runs again."""
+    pauses = list(RESOURCE_RETRY_PAUSES)
+    while True:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+        if result.returncode == 0:
+            return
+        output = result.stderr or result.stdout or ""
+        if not pauses or not resource_exhausted(output):
+            raise RuntimeError(f"{label} failed: {_failure_detail(output)}")
+        _pause(pauses.pop(0))
+
+
+def _failure_detail(output: str, limit: int = 1600) -> str:
+    """The end of a command's output, led by any error lines cut from it.
+
+    ffmpeg prints its encoder statistics after the error, so the last 1600
+    characters alone can hold no cause at all (two failed source-page encodes
+    on 24 Nov 2026 showed only x264 statistics).
+    """
+    tail = output[-limit:]
+    errors = [
+        line.strip() for line in output.splitlines()
+        if _ERROR_LINE.search(line) and line.strip() not in tail
+    ]
+    if not errors:
+        return tail
+    return "\n".join(errors[-8:]) + "\n...\n" + tail
 
 
 def _stream_seconds(path: Path, kind: str) -> Optional[float]:
