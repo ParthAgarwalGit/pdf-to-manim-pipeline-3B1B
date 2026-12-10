@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -29,6 +30,7 @@ from src.utils.render_sandbox import (
 )
 
 from .diagnostics import analyze_trace
+from .media import RESOURCE_RETRY_PAUSES, resource_exhausted
 from .models import NarratedScene, VerificationFinding, VisualContract
 from .static_verifier import V2StaticVerifier
 
@@ -112,7 +114,6 @@ class TrackedManimRenderer:
             return outcome
 
         trace_path = attempt_dir / "trace.jsonl"
-        stdout_path = attempt_dir / "render_stdout.txt"
         stderr_path = attempt_dir / "render_stderr.txt"
         video_path = attempt_dir / "video.mp4"
         if self.sandbox.is_docker and not docker_available(self.sandbox):
@@ -125,6 +126,79 @@ class TrackedManimRenderer:
                 code="RENDER_START_FAILED", severity="error", message=outcome.error,
             ))
             return outcome
+
+        # A render that ran out of memory is no verdict on its code: wait and
+        # render again, instead of handing the error to a repair or giving the
+        # scene a static page. A hung render already cost its whole timeout, so
+        # a timeout is rendered again only once.
+        static_findings = list(outcome.findings)
+        pauses = list(RESOURCE_RETRY_PAUSES)
+        timed_out_before = False
+        take = 1
+        while True:
+            outcome.findings, outcome.error = list(static_findings), None
+            rendered, output = self._execute(
+                code, scene, report.scene_class, attempt_dir, outcome,
+                quality=quality, timeout_seconds=timeout_seconds,
+            )
+            timed_out = any(item.code == "RENDER_TIMEOUT" for item in outcome.findings)
+            if (
+                rendered or not pauses or not resource_exhausted(output)
+                or (timed_out and timed_out_before)
+            ):
+                break
+            timed_out_before = timed_out_before or timed_out
+            # The failed take's console stays as evidence beside the next one;
+            # its trace must not pass for the next take's.
+            _copy_if_present(stderr_path, attempt_dir / f"render_stderr-out-of-memory-{take}.txt")
+            trace_path.unlink(missing_ok=True)
+            _pause(pauses.pop(0))
+            if self._stopping:  # stopped while waiting: start no new render
+                raise RenderInterrupted("The run stopped while a render waited for memory.")
+            take += 1
+        if not rendered:
+            return outcome
+
+        outcome.render_success = True
+        outcome.video_path = str(video_path)
+        outcome.trace_path = str(trace_path)
+        outcome.duration_seconds = probe_duration(video_path)
+        outcome.findings.extend(analyze_trace(
+            contract, scene, trace_path, outcome.duration_seconds,
+            enforce_contract=False,
+        ))
+        timestamps = sorted({
+            *[beat.end_seconds for beat in scene.beats],
+            *[item.timestamp for item in outcome.findings if item.timestamp is not None],
+            *[outcome.duration_seconds * fraction for fraction in (0.25, 0.50, 0.75)],
+            max(0.0, outcome.duration_seconds - 0.1),
+        })
+        outcome.frame_paths = extract_frames(video_path, attempt_dir / "frames", timestamps)
+        _attach_issue_screenshots(outcome.findings, outcome.frame_paths)
+        outcome.findings.extend(frame_diagnostics(outcome.frame_paths))
+        return outcome
+
+    def _execute(
+        self,
+        code: str,
+        scene: NarratedScene,
+        scene_class: str,
+        attempt_dir: Path,
+        outcome: RenderOutcome,
+        *,
+        quality: str,
+        timeout_seconds: int,
+    ) -> tuple[bool, str]:
+        """Run Manim once in a fresh scratch dir.
+
+        Returns whether it made the video (copied to ``attempt_dir``) and, when
+        it did not, its console output. A failure's error and finding go on
+        ``outcome``.
+        """
+        trace_path = attempt_dir / "trace.jsonl"
+        stdout_path = attempt_dir / "render_stdout.txt"
+        stderr_path = attempt_dir / "render_stderr.txt"
+        video_path = attempt_dir / "video.mp4"
         # Manim nests partial files deeply. A short staging root avoids the
         # Windows MAX_PATH failure while durable artifacts remain in attempt_dir.
         # It is also the per-attempt scratch dir: the process cwd and, in docker
@@ -145,7 +219,7 @@ class TrackedManimRenderer:
             try:
                 handle = start_manim(
                     scene_path=staged_scene,
-                    scene_class=report.scene_class,
+                    scene_class=scene_class,
                     flags=[self.QUALITY_FLAGS.get(quality, "-ql"), "--disable_caching"],
                     media_dir=media_dir,
                     scratch_dir=staging_dir,
@@ -169,14 +243,14 @@ class TrackedManimRenderer:
                 outcome.findings.append(VerificationFinding(
                     code="RENDER_TIMEOUT", severity="error", message=outcome.error,
                 ))
-                return outcome
+                return False, f"{_decode(exc.stdout)}\n{_decode(exc.stderr)}"
             except Exception as exc:
                 outcome.error = f"Could not start Manim: {exc}"
                 stderr_path.write_text(outcome.error, encoding="utf-8")
                 outcome.findings.append(VerificationFinding(
                     code="RENDER_START_FAILED", severity="error", message=outcome.error,
                 ))
-                return outcome
+                return False, ""
             finally:
                 if handle:
                     with self._lock:
@@ -198,34 +272,16 @@ class TrackedManimRenderer:
                 outcome.findings.append(VerificationFinding(
                     code="MANIM_RENDER_FAILED", severity="error", message=outcome.error,
                 ))
-                return outcome
-            rendered = _find_video(media_dir, report.scene_class)
+                return False, f"{stdout or ''}\n{stderr or ''}"
+            rendered = _find_video(media_dir, scene_class)
             if not rendered:
                 outcome.error = "Manim completed without producing a final MP4."
                 outcome.findings.append(VerificationFinding(
                     code="VIDEO_NOT_FOUND", severity="error", message=outcome.error,
                 ))
-                return outcome
+                return False, ""
             shutil.copy2(rendered, video_path)
-
-        outcome.render_success = True
-        outcome.video_path = str(video_path)
-        outcome.trace_path = str(trace_path)
-        outcome.duration_seconds = probe_duration(video_path)
-        outcome.findings.extend(analyze_trace(
-            contract, scene, trace_path, outcome.duration_seconds,
-            enforce_contract=False,
-        ))
-        timestamps = sorted({
-            *[beat.end_seconds for beat in scene.beats],
-            *[item.timestamp for item in outcome.findings if item.timestamp is not None],
-            *[outcome.duration_seconds * fraction for fraction in (0.25, 0.50, 0.75)],
-            max(0.0, outcome.duration_seconds - 0.1),
-        })
-        outcome.frame_paths = extract_frames(video_path, attempt_dir / "frames", timestamps)
-        _attach_issue_screenshots(outcome.findings, outcome.frame_paths)
-        outcome.findings.extend(frame_diagnostics(outcome.frame_paths))
-        return outcome
+        return True, ""
 
     @staticmethod
     def _environment(trace_path: Path, scene: NarratedScene) -> dict[str, str]:
@@ -377,6 +433,10 @@ def _slowest_animation(stderr) -> str:
     if not slowest:
         return ""
     return f" Slowest: {slowest} at {slowest_seconds:.2f} s per frame."
+
+
+def _pause(seconds: float) -> None:
+    time.sleep(seconds)
 
 
 def _decode(value) -> str:
