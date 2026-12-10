@@ -71,6 +71,10 @@ class Ledger:
                 return day
         return None
 
+    def reserved_jobs(self) -> list[str]:
+        """Jobs whose reservation hasn't been settled yet, on any day."""
+        return [job_id for entry in self.days.values() for job_id in entry.get("reserved", {})]
+
     def reserve(self, job_id: str, amount: float, day: str) -> bool:
         """Reserve once; False (and no change) when the job already has an entry on any day."""
         if self.entry_day(job_id) is not None:

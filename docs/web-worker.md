@@ -14,7 +14,9 @@ python -m src.web_worker --config PATH    # default C:/Users/Parth/Documents/3B1
 ```
 
 Ctrl+C kills the running pipeline and exits. The job stays `running` on the
-site, and the next start resumes it.
+site, and the next start resumes it. On Windows the pipeline runs in a Job
+Object that closes with the worker, so even a hard kill of the worker takes the
+pipeline and everything it started (manim, ffmpeg, Blender) with it.
 
 ## worker.env
 
@@ -34,13 +36,15 @@ Both files are gitignored (`*.env`) and never logged.
 
 `<WORK_DIR>/<jobId>/`: `input.pdf`, `runs/<slug>/<timestamp>/` (the pipeline run,
 `final.mp4` stays here), `pipeline.log`, `ffmpeg.log`, `state.json`
-(`jobId, runDir, command, startedAt`), `web.mp4`, `poster.jpg`.
+(`jobId, runDir, command, startedAt, pid`, plus `ended, outcome, body, cost`
+once the job has ended), `web.mp4`, `poster.jpg`.
 
 `<WORK_DIR>/ledger.json`: per IST day, `reserved[jobId]` (the budget, at claim)
 and `spent[jobId]` (the settled cost, which replaces the reservation on the
-same day even if the job ends after midnight). The claim asks for at most
-`cap - (spent + reserved)`; below $4 the worker reports `paused-cap` and only
-heartbeats.
+same day even if the job ends after midnight). A job is settled only once the
+site has accepted its `complete`/`fail`; until then the reservation stays. The
+claim asks for at most `cap - (spent + reserved)`; below $4 the worker reports
+`paused-cap` and only heartbeats.
 
 `<WORK_DIR>/worker.log`: one line per state change. Secrets are redacted and URLs
 cut to their host.
@@ -56,6 +60,16 @@ cut to their host.
   redacted, and at most 300 characters.
 - On restart, each job the site shows as running is resumed (`resume <runDir>`)
   when its run folder exists, converted again when the PDF is still available,
-  and otherwise failed.
+  and otherwise failed. A pipeline still alive from the last start (its pid in
+  `state.json`, and its command line naming the job id) is killed first.
+- No claim goes out until that list of running jobs has been read; a failed
+  listing is retried each cycle.
+- A job that ended but whose `complete`/`fail` didn't get through is never run
+  again: the result is kept in `state.json` and sent again each cycle and at
+  restart. A 4xx answer (other than 401/403/408/429) counts as final.
+- A claim is sent once, never retried (a retry could take a second job). After a
+  failed claim the worker lists the running jobs and recovers any it has no
+  ledger entry for. Such a job runs only once its budget fits in today's room;
+  until then the worker stays `paused-cap` and claims nothing.
 - Code: `src/web_worker/` (`worker.py` is the loop). Tests:
   `tests/test_web_worker.py`.

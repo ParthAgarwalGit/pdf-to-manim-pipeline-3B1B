@@ -76,11 +76,11 @@ class StudioApi:
         self.client.close()
 
     def request(self, method: str, path: str, body: Optional[dict] = None,
-                params: Optional[dict] = None) -> dict:
+                params: Optional[dict] = None, retry: bool = True) -> dict:
         what = f"{method} {path}"
         response = _retrying(
             lambda: self.client.request(method, path, json=body, params=params),
-            what, self.pauses, self.sleep, ApiError,
+            what, self.pauses if retry else (), self.sleep, ApiError,
         )
         if response.status_code >= 400:
             raise ApiError(f"{what}: HTTP {response.status_code} ({_error_sentence(response)})",
@@ -95,8 +95,10 @@ class StudioApi:
 
     # -- endpoints ---------------------------------------------------------
     def claim(self, worker: dict, max_budget_usd: float) -> dict:
+        # Never retried: a claim can commit on the server and lose its reply, and a
+        # retry would then take a second job. The worker recovers after a failed claim.
         return self.request("POST", "/api/worker/claim",
-                            {"worker": worker, "maxBudgetUsd": max_budget_usd})
+                            {"worker": worker, "maxBudgetUsd": max_budget_usd}, retry=False)
 
     def heartbeat(self, worker: dict) -> None:
         self.request("POST", "/api/worker/heartbeat", {"worker": worker})

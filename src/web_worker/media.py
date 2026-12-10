@@ -82,6 +82,8 @@ def run_polled(command: list[str], target: Path, log_path: Path, tick: Callable[
             process.kill_tree(child)
             temporary.unlink(missing_ok=True)
             raise
+        finally:
+            process.release(child)
     if child.returncode != 0 or not temporary.is_file():
         temporary.unlink(missing_ok=True)
         raise MediaError(f"{target.name}: ffmpeg exited with code {child.returncode}")

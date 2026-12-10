@@ -41,6 +41,13 @@ UPLOAD_FAILED = "The video could not be uploaded."
 DELIVERY_FAILED = "The video could not be delivered."
 UNEXPECTED = "The renderer hit an unexpected error."
 
+# What became of a complete/fail call.
+ACCEPTED = "accepted"
+REFUSED = "refused"        # a 4xx answer: sending it again won't change anything
+UNREPORTED = "unreported"  # the site may not have it: keep the reservation, send again later
+# 4xx answers that can come out differently when the same call is sent again later.
+RETRYABLE_4XX = {401, 403, 408, 429}
+
 MAX_PDF_BYTES = 100 * 1024 * 1024
 MAX_VIDEO_BYTES = 600 * 1024 * 1024
 MAX_POSTER_BYTES = 5 * 1024 * 1024
@@ -61,16 +68,6 @@ def utc_now() -> datetime:
 
 def iso(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-
-
-def parse_time(value) -> Optional[datetime]:
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
 
 def find_run_dir(runs_root: Path) -> Optional[Path]:
@@ -127,6 +124,12 @@ class Worker:
         self.secret_values: list[str] = config.secrets()
         # monotonic time of the last claim/progress/heartbeat that was sent
         self.last_contact: Optional[float] = None
+        # No claim until a pass over the site's running jobs has completed: at start,
+        # and again after any claim that failed or whose reply was lost.
+        self.recovered = False
+        self.startup_recovered = False
+        # The last pass left a job that doesn't fit in today's room yet.
+        self.waiting_for_room = False
 
     def close(self) -> None:
         self.api.close()
@@ -174,7 +177,6 @@ class Worker:
     # -- loop ----------------------------------------------------------------
     def run(self, once: bool = False) -> None:
         log.info("Worker %s started; jobs go to %s", __version__, self.config.work_dir)
-        self.recover()
         if once:
             self.cycle()
             return
@@ -189,7 +191,16 @@ class Worker:
             self.sleep(self.config.poll_interval)
 
     def cycle(self) -> bool:
-        """One claim (or, when today's cap is used up, a heartbeat). True when a job ran."""
+        """Re-send unreported results, finish recovery, then one claim (or, when today's cap
+        is used up, a heartbeat). True when a claimed job ran."""
+        self.resend_ended()
+        if not self.recovered:
+            self.recover(only_new=self.startup_recovered)
+            if not self.recovered:
+                if self.waiting_for_room:
+                    self.set_state("paused-cap")
+                self.heartbeat_if_quiet()
+                return False
         room = self.room()
         if room < self.config.min_job_budget_usd:
             self.set_state("paused-cap")
@@ -200,7 +211,10 @@ class Worker:
         try:
             reply = self.api.claim(self.worker_state(), room)
         except ApiError as exc:
-            log.warning("Claim failed: %s", exc)
+            # The server may have taken a job for this claim before the reply was lost.
+            log.warning("Claim failed: %s; looking for a job it may have taken", exc)
+            self.recovered = False
+            self.recover(only_new=True)
             return False
         job = reply.get("job")
         if not isinstance(job, dict):
@@ -237,33 +251,66 @@ class Worker:
         log.info("Claimed %s (%s, budget $%s)", job_id, describe(job.get("options")), money(budget))
         self.run_job(job, pdf_url=pdf_url, over_cap=over_cap)
 
-    def recover(self) -> None:
-        """Resume, restart or fail the jobs the site still shows as running on this worker."""
+    def recover(self, only_new: bool = False) -> None:
+        """Resume, restart or fail the jobs the site still shows as running on this worker.
+
+        ``only_new`` (after a failed claim) skips jobs the ledger already has: this
+        worker took those itself, so the claim can't have. ``recovered`` is set once
+        every job was handled; a job still waiting for room leaves it unset.
+        """
         try:
             jobs = self.api.running_jobs()
         except ApiError as exc:
-            log.warning("Could not list running jobs: %s", exc)
+            log.warning("Could not list running jobs: %s; no claims until this works", exc)
             return
+        if only_new:
+            jobs = [job for job in jobs if self.ledger.entry_day(job.get("id")) is None]
         if jobs:
             log.info("Recovering %d running job(s)", len(jobs))
+        waiting = False
         for job in jobs:
-            self.recover_job(job)
+            if not self.recover_job(job):
+                waiting = True
+        self.waiting_for_room = waiting
+        self.recovered = not waiting
+        if self.recovered:
+            self.startup_recovered = True
 
-    def recover_job(self, job: dict) -> None:
+    def recover_job(self, job: dict) -> bool:
+        """Handle one running job. False when it has to wait for room under today's cap."""
         job_id = job.get("id")
         if not valid_job_id(job_id):
             log.error("A running job has an invalid id; ignoring it")
-            return
-        started = parse_time(job.get("startedAt"))
-        day = ist_day(started) if started else self.today()
-        if self.ledger.reserve(job_id, self.reservation(job), day):
-            log.info("%s: reserved its budget on %s (the ledger had no entry)", job_id, day)
+            return True
         job_dir = self.config.work_dir / job_id
+        ended = ended_record(job_dir)
+        if ended is not None:
+            # It ran to the end here; only the site never heard. Never run it again.
+            log.info("%s: it already ended (%s); sending the result again", job_id, ended["outcome"])
+            self.resend(job_id, ended)
+            return True
+        pid = recorded_pid(job_dir)
+        if pid is not None and process.kill_leftover(pid, job_id):
+            log.warning("%s: stopped its pipeline (pid %d), left running by an earlier start",
+                        job_id, pid)
+        if self.ledger.entry_day(job_id) is None:
+            # Taken by a claim whose reply was lost (or the ledger lost it): it must fit today.
+            budget = self.reservation(job)
+            never_fits = budget > self.config.daily_cap_usd + 1e-9
+            if not never_fits and budget > self.room() + 1e-9:
+                log.info("%s: waiting; its $%s budget doesn't fit in today's $%s room",
+                         job_id, money(budget), money(self.room()))
+                return False
+            self.ledger.reserve(job_id, budget, self.today())
+            log.info("%s: reserved its budget on %s (the ledger had no entry)", job_id, self.today())
+            if never_fits:
+                self.run_job(job, over_cap=True)
+                return True
         run_dir = recorded_run_dir(job_dir)
         if run_dir is not None:
             log.info("%s: resuming the run in %s", job_id, run_dir)
             self.run_job(job, run_dir=run_dir)
-            return
+            return True
         pdf_url = None
         if not (job_dir / "input.pdf").is_file():
             try:
@@ -272,6 +319,7 @@ class Worker:
                 log.warning("%s: could not fetch the job: %s", job_id, exc)
         log.info("%s: starting the run again", job_id)
         self.run_job(job, pdf_url=pdf_url)
+        return True
 
     def run_job(self, job: dict, *, pdf_url=None, run_dir: Optional[Path] = None,
                 over_cap: bool = False) -> None:
@@ -287,41 +335,120 @@ class Worker:
         try:
             if over_cap:
                 raise JobFailed(OVER_CAP)
-            run.execute(pdf_url, run_dir)
+            outcome = ("done", run.execute(pdf_url, run_dir))
         except Cancelled:
-            self.report_failure(run, CANCELLED)
+            outcome = self.failure(run, CANCELLED)
         except JobFailed as exc:
-            self.report_failure(run, str(exc))
+            outcome = self.failure(run, str(exc))
         except Exception:
             log.exception("%s: unexpected error", job_id)
-            self.report_failure(run, UNEXPECTED)
+            outcome = self.failure(run, UNEXPECTED)
+        self.finish(run, *outcome)
+        self.set_state("idle")
+
+    def failure(self, run: "JobRun", reason: str) -> tuple[str, dict]:
+        error = for_user(reason, self.secret_values) or UNEXPECTED
+        log.info("%s: failed: %s", run.id, error)
+        return "failed", {"costUsd": round(run.cost, 4), "error": error}
+
+    def finish(self, run: "JobRun", outcome: str, body: dict) -> None:
+        """Record the result in state.json, tell the site, release the PDF, then settle.
+
+        When the site can't be told, the reservation stays (so the freed budget can't be
+        spent twice) and the result is sent again later; the job is never run again.
+        """
+        record = run.record_end(outcome, body)
+        result = self.send_outcome(run.id, record)
+        if outcome == "done" and result == REFUSED:
+            # The site turned the video down (409: the upload is missing): fail the job.
+            record = run.record_end(*self.failure(run, DELIVERY_FAILED))
+            result = self.send_outcome(run.id, record)
+        if result == ACCEPTED and record["outcome"] == "done":
+            log.info("%s: done (%.0f s video, $%.4f)", run.id, body["video"]["seconds"], record["cost"])
+        self.release_input(run.id)
+        if result == UNREPORTED:
+            log.warning("%s: its reservation stays until the site has the result", run.id)
+            return
+        self.settle(run.id, record["cost"])
+
+    def resend_ended(self) -> None:
+        """Send again the results the site never got (their reservations are still open)."""
+        for job_id in self.ledger.reserved_jobs():
+            if not valid_job_id(job_id):
+                continue
+            record = ended_record(self.config.work_dir / job_id)
+            if record is not None:
+                self.resend(job_id, record)
+
+    def resend(self, job_id: str, record: dict) -> None:
+        log.info("%s: sending its result (%s) again", job_id, record["outcome"])
+        if self.send_outcome(job_id, record) == UNREPORTED:
+            return
+        self.release_input(job_id)
+        self.settle(job_id, record["cost"])
+
+    def send_outcome(self, job_id: str, record: dict) -> str:
+        """complete or fail: ACCEPTED, REFUSED (a final 4xx) or UNREPORTED."""
+        body = record["body"]
+        try:
+            if record["outcome"] == "done":
+                self.api.complete(job_id, body)
+            else:
+                self.api.fail(job_id, body["costUsd"], body["error"])
+        except ApiError as exc:
+            if exc.status is not None and 400 <= exc.status < 500 and exc.status not in RETRYABLE_4XX:
+                log.error("%s: the site refused the result: %s", job_id, exc)
+                return REFUSED
+            log.error("%s: could not report the result: %s", job_id, exc)
+            return UNREPORTED
+        self.last_contact = self.monotonic()
+        return ACCEPTED
+
+    def release_input(self, job_id: str) -> None:
         try:
             self.api.release_input(job_id)
             log.info("%s: input PDF released", job_id)
         except ApiError as exc:
             log.warning("%s: could not release the input PDF: %s", job_id, exc)
-        cost = run.cost
+
+    def settle(self, job_id: str, cost: float) -> None:
         day = self.ledger.settle(job_id, cost, self.today())
         log.info("%s: settled $%.4f on %s", job_id, cost, day)
-        self.set_state("idle")
 
-    def report_failure(self, run: "JobRun", reason: str) -> None:
-        error = for_user(reason, self.secret_values) or UNEXPECTED
-        log.info("%s: failed: %s", run.id, error)
-        try:
-            self.api.fail(run.id, round(run.cost, 4), error)
-        except ApiError as exc:
-            log.error("%s: could not report the failure: %s", run.id, exc)
+
+def read_state(job_dir: Path) -> dict:
+    try:
+        state = json.loads((job_dir / "state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def ended_record(job_dir: Path) -> Optional[dict]:
+    """How the job ended (``{outcome, body, cost}``) when state.json says it ended, else None."""
+    state = read_state(job_dir)
+    if state.get("ended") is not True:
+        return None
+    cost = state.get("cost")
+    cost = float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else 0.0
+    body = state.get("body")
+    if state.get("outcome") == "done" and isinstance(body, dict):
+        return {"outcome": "done", "body": body, "cost": cost}
+    error = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(error, str) or not error:
+        error = UNEXPECTED
+    return {"outcome": "failed", "body": {"costUsd": round(cost, 4), "error": error}, "cost": cost}
+
+
+def recorded_pid(job_dir: Path) -> Optional[int]:
+    pid = read_state(job_dir).get("pid")
+    return pid if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 else None
 
 
 def recorded_run_dir(job_dir: Path) -> Optional[Path]:
     """state.json's runDir when it is a run inside this job's runs/, else a search of runs/."""
     runs = job_dir / "runs"
-    try:
-        state = json.loads((job_dir / "state.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        state = {}
-    raw = state.get("runDir") if isinstance(state, dict) else None
+    raw = read_state(job_dir).get("runDir")
     if isinstance(raw, str) and raw:
         path = Path(raw)
         if inside(path, runs) and (path / "run.json").is_file():
@@ -346,22 +473,27 @@ class JobRun:
         self.started_at = iso(worker.now())
         self.last_progress: Optional[float] = None
         self.log_start = 0
+        # {outcome, body, cost} once the job has ended; kept in state.json until reported.
+        self.ended: Optional[dict] = None
 
     @property
     def cost(self) -> float:
         return self.tracker.cost if self.tracker else 0.0
 
     # -- steps ---------------------------------------------------------------
-    def execute(self, pdf_url, resume_dir: Optional[Path]) -> None:
+    def execute(self, pdf_url, resume_dir: Optional[Path]) -> dict:
+        """Run the job; the body of the ``complete`` call when it delivered."""
         self.dir.mkdir(parents=True, exist_ok=True)
         try:
             command = self.prepare(pdf_url, resume_dir)
             code = self.run_pipeline(command)
-            self.deliver(code)
+            return self.deliver(code)
         finally:
-            if self.child is not None and self.child.poll() is None:
-                log.info("%s: stopping the pipeline", self.id)
-                process.kill_tree(self.child)
+            if self.child is not None:
+                if self.child.poll() is None:
+                    log.info("%s: stopping the pipeline", self.id)
+                    process.kill_tree(self.child)
+                process.release(self.child)
 
     def prepare(self, pdf_url, resume_dir: Optional[Path]) -> list[str]:
         try:
@@ -409,16 +541,19 @@ class JobRun:
                                        stdout=output, stderr=subprocess.STDOUT)
             log.info("%s: pipeline %s started (pid %d)", self.id, command[len(self.worker.commands.prefix)],
                      self.child.pid)
+            self.write_state()  # the pid, for a recovery after a hard kill of this worker
             self.send_progress()
             while self.child.poll() is None:
                 self.watch()
                 self.worker.sleep(self.config.poll_interval)
+        # Anything the pipeline left behind in its Job Object goes with it.
+        process.release(self.child)
         code = self.child.returncode
         self.watch(final=True)
         log.info("%s: pipeline exited with code %d", self.id, code)
         return code
 
-    def deliver(self, code: int) -> None:
+    def deliver(self, code: int) -> dict:
         if code != 0:
             reason = failure_text(self.dir / "pipeline.log", self.worker.secret_values, self.log_start)
             raise JobFailed(reason or f"The renderer stopped with exit code {code}.")
@@ -451,19 +586,21 @@ class JobRun:
             except TransferError as exc:
                 log.warning("%s: no poster: %s", self.id, exc)
         report = self.tracker.report(self.worker.secret_values) if self.tracker else None
-        body = {
+        if report is None:
+            # No run_finished event; the site still gets a report.
+            report = {
+                "runStatus": "UNKNOWN",
+                "scenesTotal": (self.tracker.scenes_total if self.tracker else None) or 0,
+                "scenesOk": (self.tracker.scenes_done if self.tracker else None) or 0,
+                "message": None,
+            }
+        # The worker sends it (and sends it again if the site can't be reached).
+        return {
             "costUsd": round(self.cost, 4),
             "video": {"bytes": web.bytes, "seconds": web.seconds, "width": web.width, "height": web.height},
             "poster": poster_sent,
             "report": report,
         }
-        try:
-            self.worker.api.complete(self.id, body)
-        except ApiError as exc:
-            log.error("%s: complete failed: %s", self.id, exc)
-            raise JobFailed(DELIVERY_FAILED) from None
-        self.worker.last_contact = self.worker.monotonic()
-        log.info("%s: done (%.0f s video, $%.4f)", self.id, web.seconds, self.cost)
 
     def upload(self, kind: str, path: Path) -> None:
         target = self.worker.api.upload_target(self.id, kind, path.stat().st_size)
@@ -533,10 +670,20 @@ class JobRun:
             log.info("%s: cancel requested on the site", self.id)
             raise Cancelled()
 
+    def record_end(self, outcome: str, body: dict) -> dict:
+        """Write how the job ended to state.json before the site is told, so it is never run again."""
+        self.ended = {"outcome": outcome, "body": body, "cost": self.cost}
+        self.write_state()
+        return self.ended
+
     def write_state(self) -> None:
-        write_json_atomic(self.dir / "state.json", {
+        state = {
             "jobId": self.id,
             "runDir": str(self.run_dir) if self.run_dir else None,
             "command": self.command,
             "startedAt": self.started_at,
-        })
+            "pid": self.child.pid if self.child is not None else None,
+        }
+        if self.ended is not None:
+            state.update(ended=True, **self.ended)
+        write_json_atomic(self.dir / "state.json", state)

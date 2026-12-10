@@ -159,6 +159,9 @@ class FakeStudio:
             fault = planned.pop(0)
             if fault == "network":
                 raise httpx.ConnectError(f"connection failed for {request.url}", request=request)
+            if fault == "lost":  # the server acts on it, then the reply never arrives
+                self.route(request, call["body"] or {})
+                raise httpx.ReadError(f"connection reset for {request.url}", request=request)
             return httpx.Response(fault, json={"error": "Injected failure."})
         if request.url.host == BLOB_HOST:
             return self.blob(request, content)
@@ -268,8 +271,19 @@ class Harness:
             setup_logging(self.work, lambda: self._worker.secret_values)
         return self._worker
 
+    def restart(self) -> Worker:
+        """A new worker process: a fresh Worker over the same WORK_DIR and the same site."""
+        if self._worker is not None:
+            self._worker.close()
+            close_logging()
+            self._worker = None
+        return self.worker
+
     def recorded(self) -> dict:
         return json.loads(self.record.read_text(encoding="utf-8"))
+
+    def state(self, job_id: str = JOB_A) -> dict:
+        return json.loads((self.job_dir(job_id) / "state.json").read_text(encoding="utf-8"))
 
     def worker_log(self) -> str:
         close_logging()
@@ -657,12 +671,19 @@ def test_happy_path_delivers_the_video(h):
 
 
 @needs_ffmpeg
-def test_missing_run_finished_sends_a_null_report(h):
-    h.control(events=HAPPY_EVENTS[:-1], video="good")
+@pytest.mark.parametrize("events, scenes, cost", [
+    (HAPPY_EVENTS[:-1], 2, 0.75),  # scenes from the tracker
+    ([], 0, 0),                    # nothing tracked: zeros
+])
+def test_missing_run_finished_sends_a_fallback_report(h, events, scenes, cost):
+    h.control(events=events, video="good")
     h.studio.queue(make_job(JOB_A, budget=4, mode="brief"))
     h.worker.run(once=True)
     complete = h.studio.api_calls("/complete")[0]["body"]
-    assert complete["report"] is None and complete["costUsd"] == 0.75
+    assert complete["report"] == {"runStatus": "UNKNOWN", "scenesTotal": scenes, "scenesOk": scenes,
+                                  "message": None}
+    assert complete["costUsd"] == cost
+    assert h.studio.jobs[JOB_A]["status"] == "done"
 
 
 # ---------------------------------------------------------------------------
@@ -805,7 +826,7 @@ def test_recovery_without_a_run_converts_again_from_the_pdf_url(h):
     assert args[0] == "convert" and args[1] == str(h.job_dir() / "input.pdf")
     assert _value(args, "--max-cost") == "4"
     assert (h.job_dir() / "input.pdf").read_bytes() == PDF
-    # No ledger entry existed, so recovery reserved once (on the claim day), then settled.
+    # No ledger entry existed, so recovery reserved once (today, where it fit), then settled.
     assert h.ledger().days == {"2026-12-11": {"reserved": {}, "spent": {JOB_A: 0.0}}}
 
 
@@ -818,6 +839,224 @@ def test_recovery_with_neither_a_run_nor_a_pdf_fails_the_job(h):
                                       "Please submit it again.")
     assert not h.record.exists()
     assert h.ledger().days["2026-12-11"]["spent"] == {JOB_A: 0.0}
+
+
+def test_no_claim_until_the_running_jobs_have_been_listed(h):
+    h.studio.running(make_job(JOB_A))  # no run, no PDF: recovery fails it
+    h.studio.queue(make_job(JOB_B, budget=4, mode="brief"))
+    h.studio.faults[("GET", "/api/worker/jobs")] = [503] * 4
+    h.control(exit=1, lines=["Message:      stop here"])
+    h.worker.run(once=True)
+    assert len(h.studio.api_calls("/api/worker/jobs")) == 4
+    assert not h.studio.api_calls("/claim") and not h.studio.api_calls("/fail")
+    assert h.studio.jobs[JOB_B]["status"] == "queued"
+    h.worker.cycle()  # the next cycle lists the running jobs, recovers A, then claims
+    paths = [c["path"] for c in h.studio.api_calls()]
+    assert paths.index(f"/api/worker/jobs/{JOB_A}/fail") < paths.index("/api/worker/claim")
+    assert h.studio.jobs[JOB_A]["error"] == RESTARTED_BEFORE_START
+    assert h.studio.jobs[JOB_B]["status"] == "failed"  # claimed and run
+
+
+# ---------------------------------------------------------------------------
+# 8b. A result the site never got: keep the reservation, send it again, never rerun
+# ---------------------------------------------------------------------------
+
+def test_an_unreported_failure_keeps_its_reservation_and_is_sent_again_not_rerun(h):
+    # A ($30) fails after spending $0.75 while the site can't take the fail call.
+    h.control(events=HAPPY_EVENTS[:5], exit=1, lines=["Message:      Scene s2 broke"])
+    h.studio.queue(make_job(JOB_A, budget=30))
+    h.studio.faults[("POST", f"/api/worker/jobs/{JOB_A}/fail")] = [503] * 8
+    h.worker.run(once=True)
+    assert len(h.studio.api_calls(f"{JOB_A}/fail")) == 4  # the try and its 3 retries
+    assert h.studio.jobs[JOB_A]["status"] == "running"
+    # The $30 stays booked: freeing $29.25 now would let a resumed A spend it again.
+    assert h.ledger().days["2026-12-11"] == {"reserved": {JOB_A: 30.0}, "spent": {}}
+    state = h.state()
+    assert state["ended"] is True and state["outcome"] == "failed"
+    assert state["body"] == {"costUsd": 0.75, "error": "Scene s2 broke"} and state["cost"] == 0.75
+
+    # The loop tries again (still down) and only claims what is left beside the $30.
+    h.record.unlink()
+    h.worker.cycle()
+    assert len(h.studio.api_calls(f"{JOB_A}/fail")) == 8
+    assert h.studio.api_calls("/claim")[-1]["body"]["maxBudgetUsd"] == 30
+
+    # Next start: the site still shows A running. It is reported, not resumed.
+    h.restart().recover()
+    assert not h.record.exists()  # the pipeline never ran again
+    assert h.studio.api_calls(f"{JOB_A}/fail")[-1]["body"] == {"costUsd": 0.75, "error": "Scene s2 broke"}
+    assert h.studio.jobs[JOB_A]["status"] == "failed"
+    assert h.ledger().days["2026-12-11"] == {"reserved": {}, "spent": {JOB_A: 0.75}}
+
+
+@needs_ffmpeg
+def test_an_unreported_delivery_is_completed_again_never_failed_or_rerun(h):
+    h.control(events=HAPPY_EVENTS, video="good")
+    h.studio.queue(make_job(JOB_A, budget=30))
+    h.studio.faults[("POST", f"/api/worker/jobs/{JOB_A}/complete")] = [503] * 4
+    h.worker.run(once=True)
+    assert not h.studio.api_calls("/fail")
+    assert h.studio.jobs[JOB_A]["status"] == "running"
+    assert h.ledger().days["2026-12-11"] == {"reserved": {JOB_A: 30.0}, "spent": {}}
+    sent = h.studio.api_calls("/complete")[0]["body"]
+    state = h.state()
+    assert state["ended"] is True and state["outcome"] == "done" and state["body"] == sent
+
+    h.record.unlink()
+    h.worker.cycle()  # the loop sends complete again
+    assert h.studio.jobs[JOB_A]["status"] == "done"
+    assert h.studio.api_calls("/complete")[-1]["body"] == sent
+    assert not h.record.exists() and not h.studio.api_calls("/fail")
+    assert len(h.studio.blob_calls("PUT")) == 2  # video + poster, uploaded once
+    assert h.ledger().days["2026-12-11"] == {"reserved": {}, "spent": {JOB_A: 0.8}}
+
+
+@needs_ffmpeg
+def test_a_delivery_the_site_refuses_fails_the_job(h):
+    h.control(events=HAPPY_EVENTS, video="good")
+    h.studio.queue(make_job(JOB_A, budget=30))
+    h.studio.faults[("POST", f"/api/worker/jobs/{JOB_A}/complete")] = [409]
+    h.worker.run(once=True)
+    assert len(h.studio.api_calls("/complete")) == 1
+    fail = h.studio.api_calls("/fail")
+    assert len(fail) == 1 and fail[0]["body"] == {"costUsd": 0.8, "error": "The video could not be delivered."}
+    assert h.ledger().days["2026-12-11"] == {"reserved": {}, "spent": {JOB_A: 0.8}}
+
+
+# ---------------------------------------------------------------------------
+# 8c. Claims: sent once; a job a lost claim took is recovered within the cap
+# ---------------------------------------------------------------------------
+
+def test_a_claim_is_sent_once_and_the_job_a_lost_reply_took_is_recovered(h):
+    h.studio.queue(make_job(JOB_A, budget=4, mode="brief"))
+    h.studio.queue(make_job(JOB_B, budget=4, mode="brief"))
+    h.studio.faults[("POST", "/api/worker/claim")] = ["lost"]  # the server takes A; the reply is lost
+    h.control(exit=1, lines=["Message:      stop here"])
+    ran = h.worker.cycle()
+    assert len(h.studio.api_calls("/claim")) == 1  # never retried, so no second job was taken
+    assert h.studio.jobs[JOB_B]["status"] == "queued" and ran is False
+    assert len(h.studio.api_calls("/api/worker/jobs")) == 2  # at start, and after the failed claim
+    # A showed up as running with no ledger entry: booked, then run.
+    assert h.recorded()["args"][0] == "convert"
+    assert h.studio.api_calls(f"{JOB_A}/fail")[0]["body"]["error"] == "stop here"
+    assert h.ledger().days["2026-12-11"] == {"reserved": {}, "spent": {JOB_A: 0.0}}
+
+
+def test_a_recovered_job_with_no_ledger_entry_waits_until_it_fits(h):
+    h.seed_ledger({"2026-12-11": {"reserved": {}, "spent": {JOB_C: 50.0}}})  # $10 left today
+    h.studio.running(make_job(JOB_A, budget=30), with_pdf=True)
+    h.studio.queue(make_job(JOB_B, budget=4, mode="brief"))
+    h.control(exit=1, lines=["Message:      stop here"])
+    h.worker.run(once=True)
+    assert not h.record.exists() and not h.studio.api_calls("/fail")  # A did not run
+    assert not h.studio.api_calls("/claim")  # and B waits behind it
+    assert h.worker.state == "paused-cap"
+    assert h.studio.api_calls("/heartbeat")[-1]["body"]["worker"]["state"] == "paused-cap"
+    assert h.ledger().committed("2026-12-11") == 50
+    h.worker.cycle()  # still no room
+    assert not h.record.exists() and not h.studio.api_calls("/claim")
+    h.now = datetime(2026, 12, 11, 18, 30, tzinfo=timezone.utc)  # midnight IST
+    h.worker.cycle()
+    assert h.studio.api_calls(f"{JOB_A}/fail")[0]["body"]["error"] == "stop here"
+    paths = [c["path"] for c in h.studio.api_calls()]
+    assert paths.index(f"/api/worker/jobs/{JOB_A}/fail") < paths.index("/api/worker/claim")
+    ledger = h.ledger()
+    assert ledger.committed("2026-12-11") == 50
+    assert ledger.days["2026-12-12"]["spent"][JOB_A] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# 8d. Pipelines never outlive the worker, and are never run twice
+# ---------------------------------------------------------------------------
+
+SUB_WORKER = r'''
+import sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from src.web_worker import process
+child = process.start([sys.executable, sys.argv[2], sys.argv[3]])
+Path(sys.argv[4]).write_text(str(child.pid), encoding="utf-8")
+time.sleep(120)
+'''
+
+PIPELINE_WITH_GRANDCHILD = r'''
+import subprocess, sys, time
+from pathlib import Path
+grandchild = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+Path(sys.argv[1]).write_text(str(grandchild.pid), encoding="utf-8")
+time.sleep(60)
+'''
+
+
+def _read_pid(path: Path, process: subprocess.Popen, seconds: float = 30) -> int:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            return int(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            assert process.poll() is None, process.stderr.read().decode("utf-8", "replace")
+            time.sleep(0.1)
+    raise AssertionError(f"{path.name} never appeared")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Job Objects are Windows-only")
+def test_a_hard_kill_of_the_worker_takes_the_pipeline_tree_with_it(tmp_path):
+    sub, pipeline = tmp_path / "sub_worker.py", tmp_path / "pipeline.py"
+    sub.write_text(SUB_WORKER, encoding="utf-8")
+    pipeline.write_text(PIPELINE_WITH_GRANDCHILD, encoding="utf-8")
+    child_file, grandchild_file = tmp_path / "child.pid", tmp_path / "grandchild.pid"
+    repo = Path(__file__).resolve().parents[1]
+    worker = subprocess.Popen([sys.executable, str(sub), str(repo), str(pipeline), str(grandchild_file),
+                               str(child_file)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE)
+    pids: list[int] = []
+    try:
+        pids = [_read_pid(child_file, worker), _read_pid(grandchild_file, worker)]
+        assert all(_alive(pid) for pid in pids)
+        worker.kill()  # TerminateProcess: no cleanup code runs in the worker
+        worker.wait(timeout=10)
+        deadline = time.monotonic() + 5
+        while any(_alive(pid) for pid in pids) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert not any(_alive(pid) for pid in pids)
+    finally:
+        if worker.poll() is None:
+            worker.kill()
+        worker.stderr.close()
+        for pid in pids:
+            if _alive(pid):
+                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="reads command lines with PowerShell")
+def test_recovery_stops_a_leftover_pipeline_but_never_an_unrelated_pid(h):
+    sleeper = "import time; time.sleep(60)"
+    leftover = subprocess.Popen([sys.executable, "-c", sleeper, "resume", str(h.job_dir(JOB_A) / "runs")])
+    unrelated = subprocess.Popen([sys.executable, "-c", sleeper, "something-else"])
+    try:
+        for job_id, pid in ((JOB_A, leftover.pid), (JOB_B, unrelated.pid)):
+            run_dir = h.job_dir(job_id) / "runs" / "input" / "2026-12-11T05-00-00Z"
+            run_dir.mkdir(parents=True)
+            (run_dir / "run.json").write_text("{}", encoding="utf-8")
+            (h.job_dir(job_id) / "state.json").write_text(json.dumps({
+                "jobId": job_id, "runDir": str(run_dir), "command": [], "pid": pid,
+                "startedAt": "2026-12-11T05:00:00Z"}), encoding="utf-8")
+            h.studio.running(make_job(job_id))
+        h.seed_ledger({"2026-12-11": {"reserved": {JOB_A: 30.0, JOB_B: 30.0}, "spent": {}}})
+        h.control(exit=1, lines=["Message:      stop here"])
+        h.worker.recover()
+        assert leftover.poll() is not None  # its command line names A: stopped before the resume
+        assert unrelated.poll() is None  # a reused pid whose command line doesn't name B: untouched
+        assert len(h.studio.api_calls("/fail")) == 2  # both were resumed
+        log = h.worker_log()
+        assert f"{JOB_A}: stopped its pipeline (pid {leftover.pid})" in log
+        assert log.index(f"{JOB_A}: stopped its pipeline") < log.index(f"{JOB_A}: resuming")
+        assert f"{JOB_B}: stopped" not in log
+    finally:
+        for child in (leftover, unrelated):
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=10)
 
 
 # ---------------------------------------------------------------------------
