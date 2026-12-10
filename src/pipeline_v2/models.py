@@ -423,6 +423,13 @@ class PipelineV2Config(BaseModel):
     # "docker" adds a networkless, resource-limited container.
     render_sandbox: Literal["native", "docker"] = "native"
     render_sandbox_image: str = "pdf2manim:latest"
+    # 3D object shots: "auto" lets a classifier send scenes about the physical
+    # craft (parts, rotors, control surfaces, attitude) to a Blender render of a
+    # trusted prop; every other scene, and any 3D scene that fails, stays 2D.
+    # "off" adds nothing to any task, so existing runs keep their hashes.
+    object_shots: Literal["off", "auto"] = "off"
+    max_object_shots: int = Field(default=6, ge=0, le=12)
+    max_object_shot_seconds: float = Field(default=480.0, ge=0.0)
     enable_delivery_checks: bool = True
     max_delivery_repair_rounds: int = Field(default=2, ge=0, le=2)
     # Professor controls. Stored as plain data so run.json round-trips them and

@@ -1,29 +1,32 @@
-# PDF-to-Video Pipeline V2
+# PDF-to-Manim
 
-V2 turns an educational PDF into a source-grounded, narrated Manim video. It plans the lesson around narration, lets Gemini create ordinary Manim from a compact creative brief, injects tracking and measured-audio timing locally, verifies low-quality previews deterministically, optionally performs up to three targeted multimodal repairs per scene, and only then renders the final video.
+`pdf2manim` turns lecture notes (a PDF) into a source-grounded, narrated Manim video, in one
+of two forms: a **brief concept visualizer** (about five minutes, every main idea shown
+visually) or an **in-depth lecture** (up to about 25 minutes, derivations and worked examples
+included). An optional on-camera presenter opens the video and introduces each new chapter
+and hard step.
 
-The previous implementations remain available in Git:
-
-- `main`: original pipeline plus Gemini Manim generation
-- `vignesh/v1.0`: TTS-first and raw-verifier experiment
-- `vignesh/v2.0`: this architecture
+It plans the lesson around narration, lets Gemini write ordinary Manim from a compact creative
+brief, injects tracking and measured-audio timing locally, verifies every preview with traced
+diagnostics and a frame-by-frame visual check, repairs what it finds, and only then renders
+the final video. Setup and day-to-day use are in [SETUP.md](SETUP.md).
 
 ## Pipeline
 
 ```text
 PDF
   -> local grounded extraction; vision OCR only for low-confidence pages
-  -> lesson plan with source references
-  -> continuous narration and semantic beats
-  -> measured TTS timing
-  -> compact per-scene creative brief
-  -> unrestricted raw Manim generation
-  -> local tracking registration + beat retiming
+  -> lesson plan: central question, hook, running example, scenes (and chapters in deep mode)
+  -> hook check and rewrite; continuous narration; script review and targeted beat fixes
+  -> presenter bridges written and planned (optional), with their budget set aside
+  -> measured TTS timing, one request per beat
+  -> compact per-scene creative brief -> raw Manim generation
+  -> local tracking registration + beat retiming + glyph-colour guard
   -> AST safety gate + tracked 480p15 preview
-  -> deterministic lifecycle/layout diagnostics
-  -> optional screenshot-guided repair
-  -> accepted high-quality scene renders
-  -> audio composition, ordered concatenation, and final A/V review
+  -> deterministic diagnostics + frame-by-frame visual QA -> repair, then one redesign
+  -> high-quality scene renders, each looked at once more
+  -> presenter clips, audio composition, ordered concatenation
+  -> delivery checks: sync, loudness, silences, clipped speech, missing presenter clips
 ```
 
 V2 does not use SceneIR or MCP internally. Gemini writes a normal `Scene`; a local AST pass changes it to a thin `TrackedScene`, registers assigned mobjects, preserves variable names for diagnostics, and retimes marked sections to narration beats. Tracking rules, region schemas, and verifier internals are not included in the model prompt.
@@ -65,7 +68,9 @@ During preview rendering, `TrackedScene` records stable state after `play()`, `w
 
 Overlap detection first measures the intersection as a fraction of the smaller leaf object's bounds. Text-related candidates are then rendered separately into small alpha masks, and occupied-pixel intersection confirms whether visible marks actually collide. Text-text collisions become warnings or errors according to severity, while geometry-geometry intersections remain allowed. Tiny-text warnings use rendered relative height rather than nominal Manim `font_size`. The HTML report shows the timestamp, generated object names, exact leaf IDs, measured ratios, and evidence frame for every finding.
 
-Because verification uses traced leaf bounds, putting several elements in a `VGroup` does not conceal a bad internal layout. Legacy strict contract/lifecycle checks remain available as unit-tested internals, but they are not imposed on creative generated scenes.
+Because verification uses traced leaf bounds, putting several elements in a `VGroup` does not conceal a bad internal layout. The trace also records any formula part whose glyphs are drawn in more than one colour (a colouring that picked characters by position and landed on the wrong ones) as a `FORMULA_SPLIT_COLOR` error; instrumentation removes such colourings before a scene first runs.
+
+Every preview is also watched frame by frame (one frame per 1.5 s) by a vision model for text overlaps, lines through text, objects cut off at the frame edge, pile-ups and words or numbers drawn in two colours. Each reported defect is confirmed on a full-size frame before it counts; confirmed defects go to repair, then to one fresh redesign, and the final render gets one more look. A defect that survives is listed in `visual_review.json` and the run is marked for review.
 
 Frames are extracted at narration boundaries, issue timestamps, 25/50/75 percent, and the final frame. A repair is accepted only when it renders, changes the checkpoint visuals, lowers the deterministic issue score, and introduces no new safety error. The original always remains available.
 
@@ -85,26 +90,26 @@ pip install -e ".[dev]"
 Copy `keys.example.env` to `keys.env` or `.env`:
 
 ```text
-GEMINI_API_KEY=...     # OCR, lesson, narration, Manim code, vision repair, and narration TTS
-# Optional: OPENAI_API_KEY (only for --tts-provider openai or legacy V1), DID_API_KEY, ANTHROPIC_API_KEY
+GEMINI_API_KEY=...     # every paid stage: OCR, lesson, narration, code, visual QA, repair, TTS, presenter
+# Optional: OPENAI_API_KEY (--tts-provider openai, eval comparisons), ANTHROPIC_API_KEY (eval
+# comparisons), DID_API_KEY (--presenter d-id)
 ```
 
-V2 needs only `GEMINI_API_KEY`. Text stages run on Gemini 4 Argon; narration uses Gemini TTS
+Only `GEMINI_API_KEY` is required. Text stages run on Gemini 4 Argon; narration uses Gemini TTS
 with the prebuilt voice `Sulafat` by default (`--voice` picks another Gemini voice such as Kore or
-Puck; `--tts-provider openai` switches to OpenAI `tts-1` with voice `alloy`). Model ids live in
-`src/pipeline_v2/model_config.py`.
+Puck; `--tts-provider openai` switches to OpenAI `tts-1` with voice `alloy`); the presenter is
+Gemini Omni speaking in the same voice. Model ids live in `src/pipeline_v2/model_config.py`.
 
 Missing keys use deterministic local fallbacks unless `--strict-keys` is supplied. Tests always strip credentials and never make paid calls.
-V2 does not use Claude; `ANTHROPIC_API_KEY` is only relevant to legacy V1 paths.
-
-The optional D-ID talking-professor backend reads `DID_API_KEY` (`D_ID_API_KEY` is accepted as a legacy alias) from the same file. See [D-ID Avatar Backend](#d-id-avatar-backend).
 
 ## Usage
 
-Normal high-quality conversion with the default three-dollar API ceiling:
-
 ```powershell
-pdf2manim convert document.pdf --quality high --max-cost 3.00 --policy standard
+# Brief concept visualizer ($4 budget, up to 12 scenes)
+pdf2manim convert document.pdf --quality high
+
+# In-depth lecture with the on-camera presenter ($20 budget, up to 24 scenes, 120 s of presenter)
+pdf2manim convert document.pdf --mode deep --quality high --presenter gemini --approve-bridges
 ```
 
 Useful controls:
@@ -136,7 +141,18 @@ pdf2manim convert document.pdf --strict-keys
 
 # Bound external and local concurrency
 pdf2manim convert document.pdf --api-workers 4 --code-workers 3 --preview-workers 2 --render-workers 1
+
+# Show scenes about a drone's parts, rotors, control surfaces or attitude as lit 3D renders (needs Blender)
+pdf2manim convert document.pdf --object-shots auto --max-object-shots 6
 ```
+
+`--object-shots auto` (off by default) asks a model which scenes are about the physical craft and
+renders those as a Blender shot of a trusted quadcopter or fixed-wing model, with labels, captions and
+equations drawn by Manim on top. A scene whose visual contract is a derivation, plot or worked
+example stays 2D, and so does any 3D shot that fails to plan or render. The picks and the reasons
+for each are written to `object_shots.json` in the run folder. Blender is found through
+`PDF2MANIM_BLENDER`, then `PATH`. Rendering is serial and slow (about 0.3 to 1 s per frame at
+1080p), so a run is capped at 480 s of 3D.
 
 The default 12-scene ceiling keeps short lessons concise. `--max-scenes` is only a ceiling;
 `--min-scenes` is the hard scene floor. If the lesson model returns fewer scenes than that floor,
@@ -190,7 +206,7 @@ Credentials, authorization headers, environment secrets, generated media, databa
 
 ## Cost and Failure Policy
 
-The default hard budget is `$3.00` (Gemini 4 Argon costs more per token than the earlier Flash model). Every paid call atomically reserves its worst-case configured token cost before execution. Actual usage replaces the reservation afterward. An ambiguous provider timeout remains conservatively charged and is not retried blindly.
+The default hard budget is `$4` for a brief video and `$20` for an in-depth lecture (`--max-cost` overrides it). Every paid call atomically reserves its worst-case configured token cost before execution. Actual usage replaces the reservation afterward. A Gemini request with no answer after 15 minutes is abandoned; that and any other ambiguous provider timeout remain conservatively charged and are not retried blindly. The presenter's share is set aside when the run starts: optional polish (visual QA, repairs, redesigns) cannot spend it and is skipped when money runs short, so the presenter is never left with nothing.
 
 Schema failures receive at most one semantic retry. Confirmed rate-limit or connection failures receive at most two bounded retries; ambiguous timeouts are never retried automatically. Vision repair allows up to three sequential attempts per scene and has no separate run-wide scene cap; the atomic dollar budget remains the global limit. A scene stops early when it passes, returns unchanged code or visuals, fails to improve deterministic diagnostics, or exhausts the budget. Cache keys include provider, model, prompt version, schema, settings, and inputs, so resume does not repeat completed paid calls.
 
@@ -198,9 +214,23 @@ Schema failures receive at most one semantic retry. Confirmed rate-limit or conn
 
 `--verifier-mode enforce` is the default. Errors and repeated text-overlap warnings can trigger bounded repair, while unrelated advisory warnings do not spend repair calls. `--verifier-mode audit` still runs static checks, preview rendering, trace diagnostics, screenshots, and final-render diagnostics, but visual findings are observational: a safe scene that renders continues and receives an `AUDIT_ACCEPTED` status. In audit mode, `--repair eligible` only repairs scripts that fail to render; it does not repair overlap or layout findings, preserving those findings for evaluation. Static safety and actual render failures remain blocking in every mode.
 
-## Presenter Extension
+## Presenter
 
-The timeline model already supports `manim`, `presenter`, `mixed`, and `transition` segments through one `SegmentRenderer` protocol. V2 currently enables only Manim. A future avatar provider can consume the same narration audio for lip synchronization, reserve presenter-safe layout regions for mixed scenes, and return a clip to the existing compositor without changing lesson planning, verification, or run-state infrastructure.
+`--presenter gemini` adds a fictional on-camera lecturer, labelled "AI-generated presenter",
+between Manim scenes; it never replaces a scene. The opening bridge says the lesson's hook. In
+an in-depth lecture an intro bridge comes before each new chapter and each hard step (a
+derivation or connection that does not continue one): it names the earlier result the part
+builds on, or the problem a new idea is for, then what the part sets out to get. Bridges are
+written by the model and checked for length and repetition; one that fails twice is dropped
+rather than spoken from a template.
+
+Bridges are proposed in `presenter/bridges.json` and render only once approved
+(`--approve-bridges`, or `pdf2manim bridges RUN_DIR --approve all` then `resume`). The
+presenter cap (`--max-presenter-seconds`, 60 s brief / 120 s deep) goes to the opening, then
+chapter intros, then hard steps. A planned bridge that does not reach the screen is listed in
+`presenter/render.json` and marks the run for review. `--presenter d-id` uses a consented
+avatar of a real professor instead (`--profile`, `--avatar-image-url`, `DID_API_KEY`); consent
+and identity verification are checked before any vendor call.
 
 ## Scene Evaluation
 
@@ -245,14 +275,7 @@ responses, and five-axis human ratings. Ratings are appended to `review/ratings.
 `--retry-interrupted` only when intentionally repeating a candidate that may have reached a
 provider before interruption.
 
-## Testing
-
-### V2 Integration Controls
-
-The `vignesh/v2.1-integration` branch keeps V2 as the default CLI. Its connected
-features include native/Docker rendering, bounded narration synchronization,
-professor directives, editable local outlines, incremental revisions, and final
-media delivery checks. No presenter is enabled by default.
+## Professor Controls and Delivery Checks
 
 ```powershell
 pdf2manim plan notes.pdf -o concept_plan.yaml
@@ -269,31 +292,31 @@ without paid calls; review its titles, goals, depth and source references before
 using it. Scope and notation checks are written to `compliance.json`.
 
 Delivery checks are on by default (`--no-delivery-check` disables them). They
-write `delivery_report.json` and flag stream, duration, silence and loudness
-issues. Standard policy retains a video marked `PARTIAL_SUCCESS`; strict policy
-withholds its official final path when checks fail. Silent offline timing audio
-is identified as a placeholder, not treated as failed spoken narration.
+write `delivery_report.json` and flag stream, duration, silence, loudness and
+clipped-speech issues (speech touching a clip's first or last frame). Before
+narration is written, the hook is checked sentence by sentence and rewritten
+until a first-time listener can follow it; a hook that still does not follow
+marks the run for review. Standard policy retains a video marked
+`PARTIAL_SUCCESS`; strict policy withholds its official final path when checks
+fail. Silent offline timing audio is identified as a placeholder, not treated
+as failed spoken narration.
 
 Native rendering strips secrets and changes working directory but is not a
 security sandbox. Docker mode adds network and resource isolation and requires
-the image to be built locally. No paid avatar calls are made by these commands.
+the image to be built locally.
 
-Remaining integration: connect the independently tested presenter provider and
-bridge modules to V2 task/budget/timeline orchestration, and replace the legacy
-professor studio's subprocess entry points with V2 services. The existing web
-studio still drives the legacy pipeline and is not the V2 interface yet.
+A Gradio web demo wraps `convert`: `pip install -e ".[demo]"`, then `python app.py`.
+
+## Testing
 
 ```powershell
-# Entire hermetic suite, including one real local Manim/FFmpeg A/V smoke
+# The hermetic suite (no keys, no network), including real local Manim/FFmpeg smokes
 pytest
 
-# V2 fast tests without the renderer smoke
-pytest tests\test_v2_models.py tests\test_v2_state_and_observability.py `
-       tests\test_v2_providers.py tests\test_v2_static_and_diagnostics.py `
-       tests\test_v2_pipeline.py -m "not integration"
+# Tests against real providers (needs keys, costs money)
+pytest -m live_api
 
-# Lint the active V2 surface
-ruff check src\pipeline_v2 src\cli.py tests\test_v2_*.py tests\test_cli.py
+ruff check src tests app.py
 ```
 
 Production execution should still use a networkless, non-root container with CPU/memory/time limits and only the run directory writable. The AST gate is deliberately conservative but is not a complete operating-system sandbox.

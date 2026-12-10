@@ -15,7 +15,7 @@ WORKDIR /app
 # Copy packaging metadata FIRST for better layer caching.
 # NOTE: pyproject.toml sets `readme = "README.md"`, so README.md MUST be present
 # at build time or `pip install` fails — this was the original build break.
-COPY pyproject.toml README.md LICENSE NOTICE requirements.txt ./
+COPY pyproject.toml README.md LICENSE NOTICE ./
 
 # Application code + web demo.
 COPY src/ src/

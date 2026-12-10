@@ -7,6 +7,7 @@ no ffmpeg runs. The fixture tests at the end build real clips with ffmpeg
 
 from __future__ import annotations
 
+import math
 import shutil
 import subprocess
 from pathlib import Path
@@ -711,6 +712,31 @@ class TestCompositionCommands:
         assert "-vf" not in commands[0]
         assert commands[0][commands[0].index("-af") + 1] == media.NARRATION_FILTER
 
+    def test_copy_video_keeps_the_encoded_picture_when_nothing_is_held(self, tmp_path, monkeypatch):
+        # A 98 s 1080p 3D shot re-encoded on a busy machine outran the 300 s limit.
+        calls = []
+        monkeypatch.setattr(media, "_run", lambda command, timeout, label: calls.append((command, timeout)))
+        self._probe(monkeypatch, {"v.mp4": _info(video=98.2), "a.mp3": _info(audio=98.21)})
+        media.compose_scene(tmp_path / "v.mp4", tmp_path / "a.mp3", tmp_path / "c.mp4",
+                            copy_video=True, timeout=982.0)
+        command, timeout = calls[0]
+        assert command[command.index("-c:v") + 1] == "copy"
+        assert "-crf" not in command and "-vf" not in command
+        assert command[command.index("-af") + 1] == media.NARRATION_FILTER
+        assert command[command.index("-c:a") + 1] == "aac"
+        assert timeout == 982.0
+
+    def test_copy_video_still_encodes_a_held_last_frame(self, tmp_path, monkeypatch):
+        calls = []
+        monkeypatch.setattr(media, "_run", lambda command, timeout, label: calls.append((command, timeout)))
+        self._probe(monkeypatch, {"v.mp4": _info(video=5.0), "a.mp3": _info(audio=7.4)})
+        media.compose_scene(tmp_path / "v.mp4", tmp_path / "a.mp3", tmp_path / "c.mp4", copy_video=True)
+        media.compose_scene(tmp_path / "v.mp4", tmp_path / "a.mp3", tmp_path / "d.mp4")
+        for command, timeout in calls:
+            assert command[command.index("-vf") + 1] == "tpad=stop_mode=clone:stop_duration=2.400"
+            assert command[command.index("-c:v") + 1] == "libx264"
+            assert timeout == 300
+
     def test_unprobeable_inputs_keep_the_longer_stream(self, tmp_path, commands, monkeypatch):
         self._probe(monkeypatch, {})
         media.compose_scene(tmp_path / "v.mp4", tmp_path / "a.mp3", tmp_path / "c.mp4")
@@ -733,6 +759,19 @@ class TestCompositionCommands:
         assert command[command.index("-movflags") + 1] == "+faststart"
         assert command.count("-i") == 3
         assert list(tmp_path.iterdir()) == []
+
+    def test_join_time_limit_grows_with_the_joined_length(self, tmp_path, monkeypatch):
+        # A 25-minute 1080p60 lecture joined on a busy machine outran a fixed 900 s.
+        limits = []
+        monkeypatch.setattr(media, "_run", lambda command, timeout, label: limits.append(timeout))
+        self._probe(monkeypatch, {
+            "a.mp4": _info(video=600.0, audio=600.5),
+            "b.mp4": _info(video=400.0),
+            "c.mp4": _info(video=10.0, audio=10.0),
+        })
+        media.concatenate([tmp_path / name for name in ("a.mp4", "b.mp4", "c.mp4")], tmp_path / "long.mp4")
+        media.concatenate([tmp_path / "c.mp4"], tmp_path / "short.mp4")
+        assert limits == [math.ceil(4.0 * 1010.5), 900]
 
     def test_long_filter_graph_goes_to_a_script_next_to_the_output(self, tmp_path, commands, monkeypatch):
         self._probe(monkeypatch, {"a.mp4": _info(video=6.0, audio=6.0)})

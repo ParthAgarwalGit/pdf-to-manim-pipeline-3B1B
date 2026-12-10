@@ -46,37 +46,3 @@ class VerificationReport(SerializableModel):
         return sum(issue.severity == "warning" for issue in self.issues)
 
 
-class RepairResult(SerializableModel):
-    code: str
-    input_tokens: Optional[int] = None
-    output_tokens: Optional[int] = None
-    latency_seconds: Optional[float] = None
-    provider: Optional[str] = None
-    model: Optional[str] = None
-
-
-class FrameExtractionResult(SerializableModel):
-    frame_paths: List[str] = Field(default_factory=list)
-    timestamps: List[float] = Field(default_factory=list)
-    issues: List[VerificationIssue] = Field(default_factory=list)
-
-
-class PipelineAttempt(SerializableModel):
-    attempt: int
-    code_path: str
-    report_path: str
-    report: VerificationReport
-
-
-class PipelineResult(SerializableModel):
-    success: bool
-    original_code: str
-    final_code: str
-    final_video_path: Optional[str] = None
-    attempts: List[PipelineAttempt] = Field(default_factory=list)
-    repaired: bool = False
-    fallback_used: bool = False
-    run_directory: Optional[str] = None
-    elapsed_seconds: float = 0.0
-    input_tokens: Optional[int] = None
-    output_tokens: Optional[int] = None

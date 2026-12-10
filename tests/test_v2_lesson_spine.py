@@ -23,9 +23,8 @@ from src.pipeline_v2.models import (
     SourceFact,
 )
 from src.pipeline_v2.planning import (
-    NARRATION_PROMPT_VERSION,
-    PROMPT_VERSION,
     PlanningService,
+    prompt_version,
 )
 from src.pipeline_v2.prompt_text import CODEGEN_STYLE_RULES, REVIEW_PASS_SCORE
 from src.pipeline_v2.providers import (
@@ -39,6 +38,9 @@ from src.prompts.review import PLANNED_CRITERIA_WEIGHTS
 
 
 FIXTURE = Path(__file__).parent / "fixtures" / "test_trig_3pages.pdf"
+# These tests plan in the default brief mode.
+PROMPT_VERSION = prompt_version("brief", "planning")
+NARRATION_PROMPT_VERSION = prompt_version("brief", "narration")
 
 
 def _without_keys(monkeypatch):
@@ -195,7 +197,7 @@ def test_lesson_prompt_uses_spine_instructions():
 
     prompt = router.prompts("lesson")[0]
     assert prompt.startswith(f"PROMPT_VERSION={PROMPT_VERSION}\n")
-    assert PROMPT_VERSION == "v2.7.2-plain-hook"
+    assert PROMPT_VERSION == "v2.7.1-brief-coverage"  # f974ba8's bump to v2.7.2-plain-hook was lost merging 2b7c2e1; runs since hash this
     assert "ONE CENTRAL QUESTION" in prompt
     assert '"page_count": 4' in prompt
     assert "Prefer 4-6 substantial scenes" in prompt  # scene guidance kept
@@ -254,7 +256,7 @@ def test_narration_prompt_has_spoken_rules_and_spine():
 
     prompt = router.prompts("narration")[0]
     assert prompt.startswith(f"PROMPT_VERSION={NARRATION_PROMPT_VERSION}\nWrite the requested")
-    assert NARRATION_PROMPT_VERSION == "v2.8.2-orient"
+    assert NARRATION_PROMPT_VERSION == "v2.8.1-voice"  # f974ba8's bump to v2.8.2-orient was lost merging 2b7c2e1; runs since hash this
     assert "SPOKEN NARRATION" in prompt
     assert "calm teaching pace" in prompt  # pace guidance kept
     assert "A REVIEWER REJECTED" not in prompt

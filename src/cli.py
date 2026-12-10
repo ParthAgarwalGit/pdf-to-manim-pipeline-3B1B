@@ -166,6 +166,24 @@ def pdf2manim() -> None:
 @click.option("--code-workers", type=click.IntRange(1, 8), default=3, show_default=True)
 @click.option("--preview-workers", type=click.IntRange(1, 4), default=2, show_default=True)
 @click.option("--render-workers", type=click.IntRange(1, 2), default=1, show_default=True)
+@click.option(
+    "--object-shots", type=click.Choice(["off", "auto"]), default="off", show_default=True,
+    help="auto: scenes about the physical craft become lit 3D renders of a drone prop (needs Blender).",
+)
+@click.option("--max-object-shots", type=click.IntRange(0, 12), default=6, show_default=True)
+@click.option(
+    "--max-object-shot-seconds", type=click.FloatRange(min=0), default=480.0, show_default=True,
+    help="Cap on 3D narration seconds in one run (Blender renders about 0.3-1 s per frame).",
+)
+@click.option(
+    "--preview-timeout", type=click.IntRange(10, 3600), default=None,
+    help="Seconds a preview render may take before it fails [default: 120, 240 in deep mode].",
+)
+@click.option(
+    "--render-timeout", type=click.IntRange(30, 7200), default=None,
+    help="Seconds a final render may take before it fails [default: 600, 1200 in deep mode]. "
+    "Raise both when other renders share the machine.",
+)
 @click.option("--render-sandbox", type=click.Choice(["native", "docker"]), default="native")
 @click.option("--sandbox-image", default="pdf2manim:latest")
 @click.option("--delivery-check/--no-delivery-check", default=True)
@@ -225,6 +243,11 @@ def convert(
     code_workers: int,
     preview_workers: int,
     render_workers: int,
+    object_shots: str,
+    max_object_shots: int,
+    max_object_shot_seconds: float,
+    preview_timeout: Optional[int],
+    render_timeout: Optional[int],
     render_sandbox: str,
     sandbox_image: str,
     delivery_check: bool,
@@ -291,6 +314,11 @@ def convert(
         code_workers=code_workers,
         preview_workers=preview_workers,
         render_workers=render_workers,
+        object_shots=object_shots,
+        max_object_shots=max_object_shots,
+        max_object_shot_seconds=max_object_shot_seconds,
+        **({"preview_timeout_seconds": preview_timeout} if preview_timeout else {}),
+        **({"render_timeout_seconds": render_timeout} if render_timeout else {}),
         render_sandbox=render_sandbox,
         render_sandbox_image=sandbox_image,
         enable_delivery_checks=delivery_check,
@@ -318,6 +346,9 @@ def convert(
     if presenter != "off":
         approval = "all approved" if approve_bridges else "approve with `pdf2manim bridges`"
         click.echo(f"  Presenter:   {presenter}, up to {config.max_presenter_seconds:g}s ({approval})")
+    if object_shots != "off":
+        click.echo(f"  3D shots:    {object_shots}, up to {max_object_shots} scenes / "
+                   f"{config.max_object_shot_seconds:g}s (Blender)")
     result = PipelineV2(config).run(input_pdf)
     _print_result(result)
 

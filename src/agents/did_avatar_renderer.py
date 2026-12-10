@@ -1,13 +1,9 @@
-"""D-ID avatar renderer: the ``did-avatar`` render backend.
+"""D-ID REST client for the V2 presenter's ``d-id`` provider.
 
-When a run selects ``render_backend="did-avatar"``, this agent replaces the
-Manim render stage. Every narrated scene becomes a talking-professor clip:
+``pipeline_v2.presenter.DIDPresenter`` drives it for one bridge at a time:
 
-    scene narration --POST /talks--> talk id --GET /talks/{id} (poll)--> done
-        --> result_url --download--> <run>/avatar/<scene_id>.mp4  (video + voice)
-
-D-ID speaks the narration itself with a stock voice, so the pipeline skips
-TTS in this mode; the composer concatenates the clips keeping their audio.
+    bridge text --POST /talks--> talk id --GET /talks/{id} (poll)--> done
+        --> result_url --download--> the bridge clip (video + stock voice)
 
 Safety rules this module enforces:
 - The portrait is an explicit public HTTPS image URL of a fictional or
@@ -31,19 +27,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Tuple, TypeVar
 
-from src.agents.base import (
-    Agent,
-    AgentExecutionError,
-    AgentInput,
-    AgentOutput,
-    BackoffStrategy,
-    RetryPolicy,
-)
-from src.orchestrator.retry_policy import execute_with_retry
+from src.agents.base import AgentExecutionError, BackoffStrategy, RetryPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -199,6 +186,42 @@ def _error_summary(body: bytes) -> str:
     return str(data)[:300]
 
 
+def default_retry_policy() -> RetryPolicy:
+    """Transient D-ID failures are retried with exponential backoff."""
+    return RetryPolicy(
+        max_attempts=4,
+        backoff_strategy=BackoffStrategy.EXPONENTIAL,
+        base_delay_seconds=2.0,
+        max_delay_seconds=30.0,
+        retryable_errors=list(TRANSIENT_ERRORS),
+    )
+
+
+T = TypeVar("T")
+
+
+def execute_with_retry(call: Callable[[], T], policy: RetryPolicy, label: str) -> T:
+    """Run ``call``, retrying failures whose ``error_code`` the policy lists as retryable."""
+    for attempt in range(max(1, policy.max_attempts)):
+        try:
+            return call()
+        except Exception as exc:
+            code = getattr(exc, "error_code", None)
+            last = attempt >= policy.max_attempts - 1
+            if last or code is None or code not in policy.retryable_errors:
+                raise
+            if policy.backoff_strategy == BackoffStrategy.EXPONENTIAL:
+                delay = policy.base_delay_seconds * 2 ** attempt
+            elif policy.backoff_strategy == BackoffStrategy.LINEAR:
+                delay = policy.base_delay_seconds * (attempt + 1)
+            else:
+                delay = policy.base_delay_seconds
+            delay = min(delay, policy.max_delay_seconds)
+            logger.warning("%s failed with %s; retrying in %.1fs.", label, code, delay)
+            time.sleep(delay)
+    raise AssertionError("unreachable")
+
+
 class DIDClient:
     """Minimal D-ID REST client. Every request goes through ``transport``."""
 
@@ -215,7 +238,7 @@ class DIDClient:
             raise ValueError("A D-ID API key is required.")
         self._api_key = api_key
         self._transport = transport or urllib_transport
-        self.retry_policy = retry_policy or DIDAvatarRendererAgent.default_retry_policy()
+        self.retry_policy = retry_policy or default_retry_policy()
         self.request_timeout = request_timeout
         self.download_timeout = download_timeout
         self.base_url = base_url.rstrip("/")
@@ -400,327 +423,3 @@ class DIDClient:
         tmp.write_bytes(raw)
         tmp.replace(dest)
         return dest
-
-
-# ── agent contract ──────────────────────────────────────────────────────
-
-@dataclass
-class AvatarScene:
-    scene_id: str
-    text: str
-
-
-@dataclass
-class AvatarSceneResult:
-    scene_id: str
-    status: str  # done | failed | skipped
-    video_path: Optional[str] = None
-    duration_seconds: Optional[float] = None
-    talk_id: Optional[str] = None
-    polls: int = 0
-    error_code: Optional[str] = None
-    error: Optional[str] = None
-
-    @property
-    def success(self) -> bool:
-        return self.status == "done" and bool(self.video_path)
-
-
-class DIDAvatarRendererInput(AgentInput):
-    def __init__(
-        self,
-        scenes: List[AvatarScene],
-        output_dir: str,
-        image_url: str,
-        voice_id: str = DEFAULT_VOICE_ID,
-        poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
-        max_poll_attempts: int = DEFAULT_MAX_POLL_ATTEMPTS,
-        max_estimated_seconds: Optional[float] = DEFAULT_MAX_ESTIMATED_SECONDS,
-    ):
-        self.scenes = scenes
-        self.output_dir = output_dir
-        self.image_url = image_url
-        self.voice_id = voice_id
-        self.poll_interval_seconds = poll_interval_seconds
-        self.max_poll_attempts = max_poll_attempts
-        self.max_estimated_seconds = max_estimated_seconds
-
-
-@dataclass
-class DIDAvatarRendererOutput(AgentOutput):
-    scene_results: List[AvatarSceneResult] = field(default_factory=list)
-    report: Dict[str, Any] = field(default_factory=dict)
-
-    @property
-    def rendered(self) -> int:
-        return sum(1 for r in self.scene_results if r.success)
-
-
-class DIDAvatarRendererAgent(Agent):
-    """Renders one D-ID talking-professor clip per narrated scene.
-
-    Scene-level failures are isolated: a rejected or timed-out talk fails
-    that scene only. Authentication and credit errors stop further calls
-    for the run (they would fail every scene) and mark the rest skipped.
-    """
-
-    def __init__(
-        self,
-        api_key: Optional[str] = None,
-        strict: bool = False,
-        client: Optional[DIDClient] = None,
-        transport: Optional[Transport] = None,
-        retry_policy: Optional[RetryPolicy] = None,
-        request_timeout: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
-        download_timeout: float = DEFAULT_DOWNLOAD_TIMEOUT_SECONDS,
-        sleep: Callable[[float], None] = time.sleep,
-    ):
-        self.api_key = resolve_did_api_key() if api_key is None else api_key
-        self.strict = strict
-        self._retry_policy = retry_policy or self.default_retry_policy()
-        self._client = client
-        self._transport = transport
-        self.request_timeout = request_timeout
-        self.download_timeout = download_timeout
-        self._sleep = sleep
-
-    def __repr__(self) -> str:  # never show the key
-        return f"DIDAvatarRendererAgent(strict={self.strict}, key_configured={bool(self.api_key)})"
-
-    @staticmethod
-    def default_retry_policy() -> RetryPolicy:
-        return RetryPolicy(
-            max_attempts=4,
-            backoff_strategy=BackoffStrategy.EXPONENTIAL,
-            base_delay_seconds=2.0,
-            max_delay_seconds=30.0,
-            retryable_errors=list(TRANSIENT_ERRORS),
-        )
-
-    def get_retry_policy(self) -> RetryPolicy:
-        # Transient errors are retried per request inside the client; the
-        # stage itself is not re-run (that would re-render finished scenes).
-        return RetryPolicy(max_attempts=1, retryable_errors=[])
-
-    def validate_input(self, input_data: AgentInput) -> bool:
-        return (
-            isinstance(input_data, DIDAvatarRendererInput)
-            and isinstance(input_data.scenes, list)
-            and bool(input_data.output_dir)
-        )
-
-    @property
-    def client(self) -> DIDClient:
-        if self._client is None:
-            self._client = DIDClient(
-                self.api_key,
-                transport=self._transport,
-                retry_policy=self._retry_policy,
-                request_timeout=self.request_timeout,
-                download_timeout=self.download_timeout,
-            )
-        return self._client
-
-    def _redact(self, text: Any) -> str:
-        return redact(text, [self.api_key])
-
-    def execute(self, input_data: AgentInput) -> DIDAvatarRendererOutput:
-        if not self.validate_input(input_data):
-            raise AgentExecutionError("INVALID_INPUT", "Expected DIDAvatarRendererInput with scenes and output_dir.")
-        try:
-            image_url = validate_avatar_image_url(input_data.image_url)
-        except ValueError as exc:
-            raise AgentExecutionError(INVALID_IMAGE_URL, str(exc))
-
-        results: List[AvatarSceneResult] = []
-        credits_before = credits_after = None
-        if not self.api_key:
-            message = "DID_API_KEY (or D_ID_API_KEY) is not set; the did-avatar backend cannot render."
-            if self.strict:
-                raise AgentExecutionError(MISSING_API_KEY, message + " Required in --strict mode.")
-            logger.warning(message + " Every avatar scene is marked failed.")
-            results = [
-                AvatarSceneResult(scene.scene_id, "failed", error_code=MISSING_API_KEY, error=message)
-                for scene in input_data.scenes
-            ]
-        else:
-            credits_before = self._credits()
-            results = self._render_all(input_data, image_url)
-            if any(r.talk_id for r in results):
-                credits_after = self._credits()
-
-        output = DIDAvatarRendererOutput(scene_results=results)
-        output.report = self._report(input_data, image_url, results, credits_before, credits_after)
-        logger.info(
-            "D-ID avatar: %d/%d scene clip(s) rendered (%d failed, %d skipped)",
-            output.rendered, len(results),
-            sum(1 for r in results if r.status == "failed"),
-            sum(1 for r in results if r.status == "skipped"),
-        )
-        return output
-
-    def _credits(self) -> Optional[int]:
-        try:
-            return self.client.remaining_credits()
-        except Exception as exc:  # informational only
-            logger.info("D-ID credit balance unavailable: %s", self._redact(exc))
-            return None
-
-    def _render_all(self, input_data: DIDAvatarRendererInput, image_url: str) -> List[AvatarSceneResult]:
-        avatar_dir = Path(input_data.output_dir) / AVATAR_DIRNAME
-        results: List[AvatarSceneResult] = []
-        fatal: Optional[DIDAPIError] = None
-        budget = input_data.max_estimated_seconds
-        spent = 0.0
-        for scene in input_data.scenes:
-            if fatal is not None:
-                results.append(AvatarSceneResult(
-                    scene.scene_id, "skipped", error_code=fatal.error_code,
-                    error="Not attempted after an earlier run-wide D-ID failure.",
-                ))
-                continue
-            if not (scene.text or "").strip():
-                results.append(AvatarSceneResult(scene.scene_id, "skipped", error="Scene has no narration."))
-                continue
-            estimate = estimate_seconds(scene.text)
-            if budget is not None and spent + estimate > budget:
-                results.append(AvatarSceneResult(
-                    scene.scene_id, "skipped", error_code=BUDGET_EXCEEDED,
-                    error=f"Over the {budget:g}s avatar narration budget (max_avatar_seconds).",
-                ))
-                continue
-            spent += estimate
-            try:
-                results.append(self._render_scene(scene, input_data, image_url, avatar_dir))
-            except DIDAPIError as exc:
-                logger.warning("D-ID scene %s failed: [%s] %s", scene.scene_id, exc.error_code, self._redact(exc.message))
-                results.append(AvatarSceneResult(
-                    scene.scene_id, "failed", talk_id=getattr(exc, "talk_id", None),
-                    polls=getattr(exc, "polls", 0), error_code=exc.error_code, error=self._redact(exc.message),
-                ))
-                if exc.error_code in RUN_FATAL_ERRORS:
-                    fatal = exc
-            except Exception as exc:  # isolation: never let one scene sink the run
-                logger.warning("D-ID scene %s failed unexpectedly: %s", scene.scene_id, self._redact(exc))
-                results.append(AvatarSceneResult(
-                    scene.scene_id, "failed", error_code="DID_UNEXPECTED_ERROR",
-                    error=self._redact(f"{type(exc).__name__}: {exc}"),
-                ))
-        return results
-
-    def _render_scene(
-        self,
-        scene: AvatarScene,
-        input_data: DIDAvatarRendererInput,
-        image_url: str,
-        avatar_dir: Path,
-    ) -> AvatarSceneResult:
-        talk_id = self.client.create_talk(image_url, scene.text, input_data.voice_id)
-        logger.info("D-ID talk %s created for scene %s", talk_id, scene.scene_id)
-        dest = avatar_dir / f"{scene.scene_id}.mp4"
-        status, polls = self.client.wait_and_download(
-            talk_id, dest, input_data.poll_interval_seconds, input_data.max_poll_attempts, self._sleep,
-        )
-        return AvatarSceneResult(
-            scene.scene_id, "done", video_path=str(dest),
-            duration_seconds=_clip_duration(dest, status.get("duration")),
-            talk_id=talk_id, polls=polls,
-        )
-
-    def _report(self, input_data, image_url, results, credits_before, credits_after) -> Dict[str, Any]:
-        scenes = []
-        for result in results:
-            entry = asdict(result)
-            if entry.get("video_path"):
-                try:
-                    entry["video_path"] = Path(entry["video_path"]).relative_to(input_data.output_dir).as_posix()
-                except ValueError:
-                    entry["video_path"] = Path(entry["video_path"]).name
-            entry["error"] = self._redact(entry["error"]) if entry.get("error") else None
-            scenes.append(entry)
-        report = {
-            "backend": "did-avatar",
-            "provider": "d-id",
-            "endpoint": f"POST {DID_API_BASE}{TALKS_PATH}",
-            "image_url": display_url(image_url),
-            "voice_id": input_data.voice_id,
-            "poll_interval_seconds": input_data.poll_interval_seconds,
-            "max_poll_attempts": input_data.max_poll_attempts,
-            "max_estimated_seconds": input_data.max_estimated_seconds,
-            "rendered": sum(1 for r in results if r.success),
-            "failed": sum(1 for r in results if r.status == "failed"),
-            "skipped": sum(1 for r in results if r.status == "skipped"),
-            "credits_before": credits_before,
-            "credits_after": credits_after,
-            "scenes": scenes,
-        }
-        # Belt and braces: nothing in the report may carry the key.
-        return json.loads(self._redact(json.dumps(report)))
-
-
-def _clip_duration(path: Path, reported: Any) -> Optional[float]:
-    try:
-        from src.utils.media_probe import probe
-
-        info = probe(str(path))
-        if info and info.duration:
-            return round(float(info.duration), 3)
-    except Exception:  # ffprobe missing: fall back to D-ID's figure
-        pass
-    try:
-        return round(float(reported), 3) if reported is not None else None
-    except (TypeError, ValueError):
-        return None
-
-
-# ── lip-synced presenter (hybrid backend) ───────────────────────────────
-
-class DIDLipSyncProvider:
-    """Presenter avatar for the hybrid backend: D-ID lip-syncs a stock,
-    fictional or licensed portrait to the pipeline's own narration audio,
-    so presenter, split and Manim scenes share one voice.
-
-    Implements the ``AvatarProvider`` interface of ``presenter_agent``
-    (``name`` + ``render``). Errors propagate as DIDAPIError (redacted); the
-    presenter stage then falls back to a plain Manim scene or a title card.
-    """
-
-    name = "d-id"
-
-    def __init__(
-        self,
-        image_url: str,
-        api_key: Optional[str] = None,
-        client: Optional[DIDClient] = None,
-        poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
-        max_poll_attempts: int = DEFAULT_MAX_POLL_ATTEMPTS,
-        sleep: Callable[[float], None] = time.sleep,
-    ):
-        self.image_url = validate_avatar_image_url(image_url)
-        if client is None:
-            key = resolve_did_api_key() if api_key is None else api_key
-            if not key:
-                raise ValueError("DID_API_KEY (or D_ID_API_KEY) is required for the D-ID presenter.")
-            client = DIDClient(key)
-        self.client = client
-        self.poll_interval_seconds = poll_interval_seconds
-        self.max_poll_attempts = max_poll_attempts
-        self._sleep = sleep
-        self.talks: List[Dict[str, Any]] = []
-
-    def __repr__(self) -> str:  # never show the key
-        return f"DIDLipSyncProvider(image_url={display_url(self.image_url)!r})"
-
-    def render(self, audio_path: str, text: str, out_path: str, width: int, height: int) -> Optional[str]:
-        audio_url = self.client.upload_audio(Path(audio_path))
-        talk_id = self.client.create_talk_from_audio(self.image_url, audio_url)
-        status, polls = self.client.wait_and_download(
-            talk_id, Path(out_path), self.poll_interval_seconds, self.max_poll_attempts, self._sleep,
-        )
-        self.talks.append({
-            "talk_id": talk_id,
-            "polls": polls,
-            "duration_seconds": _clip_duration(Path(out_path), status.get("duration")),
-        })
-        logger.info("D-ID lip-synced presenter clip %s (%d polls)", talk_id, polls)
-        return out_path

@@ -29,7 +29,7 @@ from src.pipeline_v2.planning import PlanningService
 from src.pipeline_v2.providers import MissingProviderKey
 from src.pipeline_v2.rendering import RenderOutcome
 from src.pipeline_v2.visual_qa import parse_defects, qa_timestamps, review_frames
-from tests.test_did_avatar import needs_ffmpeg
+from tests.media_helpers import needs_ffmpeg
 
 FIXTURE = Path(__file__).parent / "fixtures" / "test_trig_3pages.pdf"
 SCENE = "scene_001"
