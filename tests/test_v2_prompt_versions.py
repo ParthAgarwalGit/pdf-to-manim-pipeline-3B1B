@@ -19,7 +19,7 @@ import pytest
 from src.pipeline_v2 import PipelineV2, PipelineV2Config, RunStatus
 from src.pipeline_v2.models import LessonPlan, SourceDocument, SourceFact
 from src.pipeline_v2.observability import RunArtifacts
-from src.pipeline_v2.pipeline import _input_hash
+from src.pipeline_v2.pipeline import KEEP_TASKS_ENV, _input_hash
 from src.pipeline_v2.planning import (
     PROMPT_VERSION_ALIASES,
     PROMPT_VERSIONS,
@@ -231,6 +231,62 @@ def test_rerunning_a_succeeded_planning_task_warns_with_the_old_hash(tmp_path):
     assert warnings[0]["input_hash"] == _input_hash({"v": 2})
     assert warnings[0]["run_status_before"] == "SUCCESS"
     assert "retry-scenes or revise" in warnings[0]["message"]
+
+
+def _render_task(pipeline, calls):
+    async def run(task_id, payload, fail=False):
+        async def operation():
+            calls.append((task_id, payload))
+            if fail:
+                raise RuntimeError("render failed")
+            return {"out": payload}
+        return await pipeline._task(task_id, "object_render", "s01", payload, operation)
+    return run
+
+
+def test_kept_tasks_reuse_finished_output_although_inputs_changed(tmp_path, monkeypatch):
+    monkeypatch.delenv(KEEP_TASKS_ENV, raising=False)
+    pipeline = _bare_pipeline(tmp_path)
+    calls = []
+    run = _render_task(pipeline, calls)
+    asyncio.run(run("render3d-s01", {"v": 1}))
+    asyncio.run(run("compose-s01", {"v": 1}))
+
+    monkeypatch.setenv(KEEP_TASKS_ENV, " shotspec-*, render3d-* ")
+    assert asyncio.run(run("render3d-s01", {"v": 2})) == {"out": {"v": 1}}
+    assert asyncio.run(run("compose-s01", {"v": 2})) == {"out": {"v": 2}}    # not listed
+    assert asyncio.run(run("render3d-s02", {"v": 2})) == {"out": {"v": 2}}   # never finished
+    assert calls == [("render3d-s01", {"v": 1}), ("compose-s01", {"v": 1}),
+                     ("compose-s01", {"v": 2}), ("render3d-s02", {"v": 2})]
+
+    # Recorded under the new inputs, so a later resume reuses it without the switch.
+    monkeypatch.delenv(KEEP_TASKS_ENV)
+    assert asyncio.run(run("render3d-s01", {"v": 2})) == {"out": {"v": 1}}
+    assert len(calls) == 4
+    kept = [e["task_id"] for e in _events(tmp_path / "run")
+            if e["event"] == "task_resumed" and KEEP_TASKS_ENV in e["message"]]
+    assert kept == ["render3d-s01"]
+
+
+def test_changed_inputs_rerun_without_the_keep_switch(tmp_path, monkeypatch):
+    monkeypatch.delenv(KEEP_TASKS_ENV, raising=False)
+    pipeline = _bare_pipeline(tmp_path)
+    calls = []
+    run = _render_task(pipeline, calls)
+    asyncio.run(run("render3d-s01", {"v": 1}))
+    assert asyncio.run(run("render3d-s01", {"v": 2})) == {"out": {"v": 2}}
+    assert len(calls) == 2
+
+
+def test_failed_tasks_are_never_kept(tmp_path, monkeypatch):
+    pipeline = _bare_pipeline(tmp_path)
+    calls = []
+    run = _render_task(pipeline, calls)
+    with pytest.raises(RuntimeError):
+        asyncio.run(run("render3d-s01", {"v": 1}, fail=True))
+    monkeypatch.setenv(KEEP_TASKS_ENV, "render3d-*")
+    assert asyncio.run(run("render3d-s01", {"v": 2})) == {"out": {"v": 2}}
+    assert len(calls) == 2
 
 
 # ── end to end, offline ─────────────────────────────────────────────────────

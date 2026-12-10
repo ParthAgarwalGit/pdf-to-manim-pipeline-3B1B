@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import hashlib
 import json
 import os
@@ -92,6 +93,7 @@ from .presenter import (
 from .prompt_text import BEAT_FIX_MAX_EXTRA_WORDS, DEFAULT_VOICE
 from .providers import MissingProviderKey, ProviderRouter, STRUCTURED_OUTPUT_VERSION
 from .rendering import VERIFIER_VERSION, RenderOutcome, TrackedManimRenderer, probe_duration
+from .scene3d import planner as shot_planner
 from .report import write_costs, write_html_report, write_storyboard
 from .script_review import (
     SCRIPT_REVIEW_PROMPT_VERSION,
@@ -142,6 +144,15 @@ T = TypeVar("T")
 # Tasks whose re-run re-plans the video: a resume warns before redoing one
 # that already succeeded.
 REPLAN_TASKS = frozenset({"ocr-enrichment", "lesson", "narration", "narration-revised"})
+# Comma-separated task-id patterns (fnmatch) whose finished output a resume keeps
+# even though their inputs changed: hours of finished 3D renders survive a fix to
+# code those renders never ran. Unset, every changed input re-runs.
+KEEP_TASKS_ENV = "PDF2MANIM_KEEP_TASKS"
+
+
+def _kept_task(task_id: str) -> bool:
+    patterns = [item.strip() for item in os.environ.get(KEEP_TASKS_ENV, "").split(",")]
+    return any(fnmatch.fnmatchcase(task_id, pattern) for pattern in patterns if pattern)
 # A hook rewrite, then at most one more that fixes only the first one's shape.
 HOOK_REWRITE_ATTEMPTS = 2
 # Words a beat fix may add beyond the BEAT_FIX_MAX_EXTRA_WORDS it is asked for:
@@ -179,6 +190,12 @@ class PipelineV2:
         self._preview_limit = asyncio.Semaphore(self.config.preview_workers)
         self._repair_limit = asyncio.Semaphore(self.config.repair_workers)
         self._render_limit = asyncio.Semaphore(self.config.render_workers)
+        # One Blender render at a time: it holds the GPU.
+        self._object_render_limit = asyncio.Semaphore(1)
+        # 3D object shots (object_shots="auto"): the classifier's picks and
+        # the gate's kept scenes, both asyncio tasks set at the start of a run.
+        self._object_shot_picks: Optional[asyncio.Task] = None
+        self._object_shot_gate: Optional[asyncio.Task] = None
         self._retry_scene_ids: set[str] | None = None
         self._retry_attempts: dict[str, int] = {}
         self._previous_scene_results: dict[str, SceneResult] = {}
@@ -700,6 +717,15 @@ class PipelineV2:
                 contract_tasks[batch_index] = asyncio.create_task(
                     self._contract_task(planner, batch, lesson, source, batch_index),
                     name=f"visual-{batch_index:03d}",
+                )
+
+            if self.config.object_shots == "auto" and self.config.enable_render:
+                self._object_shot_picks = asyncio.create_task(
+                    self._plan_object_shots(router, lesson, narration), name="object-shot-plan",
+                )
+                self._object_shot_gate = asyncio.create_task(
+                    self._gate_object_shots(narration, tts_tasks, contract_tasks, scene_batch),
+                    name="object-shot-gate",
                 )
 
             selected_ids = self._retry_scene_ids or {
@@ -2029,6 +2055,14 @@ class PipelineV2:
                 artifact_prefix / "visual_contract.json",
                 contract.model_dump(mode="json"),
             )
+            if (self._object_shot_picks is not None and not retry_attempt
+                    and scene_id not in self._revision_actions):
+                shot_result = await self._object_shot_scene(
+                    scene_id=scene_id, timed_scene=timed_scene, lesson_scene=lesson_scene,
+                    scene_dir=scene_dir, result=result, generator=generator,
+                )
+                if shot_result is not None:
+                    return shot_result
             fact_ids = {fact_id for beat in timed_scene.beats for fact_id in beat.source_fact_ids}
             facts = [fact for fact in source.facts if fact.fact_id in fact_ids]
             code_payload: dict[str, Any] = {
@@ -2597,6 +2631,188 @@ class PipelineV2:
             )
             return result
 
+    # ── 3D object shots ─────────────────────────────────────────────────
+
+    async def _plan_object_shots(
+        self, router: ProviderRouter, lesson: LessonPlan, narration: NarrationPlan,
+    ) -> list[dict]:
+        """The classifier's picks: scenes whose point is the physical craft."""
+
+        if shot_planner.find_blender_path() is None:
+            self.artifacts.event(
+                "object_shots_skipped", stage="object_shots",
+                message="Blender was not found; every scene stays 2D.",
+            )
+            return []
+        goals = {scene.scene_id: scene for scene in lesson.scenes}
+        scenes = [
+            {"scene_id": scene.scene_id, "title": goals[scene.scene_id].title,
+             "goal": goals[scene.scene_id].learning_goal, "narration": scene.narration}
+            for scene in narration.scenes if scene.scene_id in goals
+        ]
+        try:
+            return await self._task(
+                "object-shot-plan", "object_shots", None,
+                {"scenes": scenes, "prompt_version": shot_planner.PICK_PROMPT_VERSION,
+                 "model": shot_planner.TEXT_MODEL},
+                lambda: shot_planner.pick_scenes(router, scenes, "object-shot-plan"),
+            ) or []
+        except BudgetExceeded:
+            raise
+        except Exception as exc:
+            self.artifacts.event(
+                "object_shots_skipped", stage="object_shots",
+                message=f"Choosing 3D scenes failed; every scene stays 2D. {exc}",
+            )
+            return []
+
+    async def _gate_object_shots(
+        self, narration: NarrationPlan, tts_tasks: dict[str, asyncio.Task],
+        contract_tasks: dict[int, asyncio.Task], scene_batch: dict[str, int],
+    ) -> dict[str, dict]:
+        """Keep picks in scene order under the caps; write object_shots.json."""
+
+        picks = await self._object_shot_picks if self._object_shot_picks else []
+        picked = {pick["scene_id"] for pick in picks}
+        durations: dict[str, float] = {}
+        archetypes: dict[str, str] = {}
+        for scene in narration.scenes:
+            if scene.scene_id not in picked:
+                continue
+            timed = NarratedScene.model_validate(await tts_tasks[scene.scene_id])
+            durations[scene.scene_id] = shot_planner.shot_duration(timed) or 0.0
+            try:
+                batch = VisualContractBatch.model_validate(
+                    await contract_tasks[scene_batch[scene.scene_id]]
+                )
+                archetypes[scene.scene_id] = next(
+                    (c.archetype for c in batch.contracts if c.scene_id == scene.scene_id), "",
+                )
+            except BudgetExceeded:
+                raise
+            except Exception:
+                archetypes[scene.scene_id] = ""
+        kept, decisions = shot_planner.gate_picks(
+            picks, [scene.scene_id for scene in narration.scenes], durations, archetypes,
+            max_shots=self.config.max_object_shots,
+            max_seconds=self.config.max_object_shot_seconds,
+        )
+        self.artifacts.write_json("object_shots.json", decisions)
+        self.artifacts.event(
+            "object_shots_planned", stage="object_shots",
+            message=(f"{len(kept)} of {len(picks)} picked scene(s) will be 3D object shots: "
+                     + (", ".join(f"{sid} ({d['prop']})" for sid, d in kept.items()) or "none")),
+            kept=sorted(kept), picked=sorted(picked),
+        )
+        return kept
+
+    async def _object_shot_scene(
+        self, *, scene_id: str, timed_scene: NarratedScene, lesson_scene: Any,
+        scene_dir: Path, result: SceneResult, generator: Any,
+    ) -> Optional[SceneResult]:
+        """Render ``scene_id`` as a 3D object shot, or ``None`` to fall back to 2D Manim.
+
+        Everything but the budget is caught here: a 3D failure must send the
+        scene back to the Manim path, never fail it.
+        """
+
+        try:
+            # Only picked scenes wait for the gate, which waits for every picked
+            # scene's narration and contract; the rest go straight to Manim.
+            picks = await self._object_shot_picks if self._object_shot_picks else []
+            if scene_id not in {pick["scene_id"] for pick in picks}:
+                return None
+            kept = await self._object_shot_gate if self._object_shot_gate else {}
+            decision = kept.get(scene_id)
+            if decision is None:
+                return None
+            duration = shot_planner.shot_duration(timed_scene)
+            if not duration or not timed_scene.audio_path:
+                return None
+            prop = decision["prop"]
+            version = shot_planner.scene3d_version()
+            beats = shot_planner.beats_of(timed_scene)
+            router = generator.router
+            spec_data = await self._task(
+                f"shotspec-{scene_id}", "object_shots", scene_id,
+                {"beats": beats, "duration": duration, "prop": prop,
+                 "title": lesson_scene.title, "goal": lesson_scene.learning_goal,
+                 "prompt_version": shot_planner.SHOT_PROMPT_VERSION,
+                 "model": shot_planner.TEXT_MODEL, "scene3d": version},
+                lambda: shot_planner.write_shot_spec(
+                    router, task_id=f"shotspec-{scene_id}", scene_id=scene_id, prop=prop,
+                    title=lesson_scene.title, goal=lesson_scene.learning_goal,
+                    beats=beats, duration=duration,
+                ),
+                dependencies=[f"tts-{scene_id}", "object-shot-plan"],
+            )
+            if spec_data.get("unsuitable"):
+                self.artifacts.event(
+                    "object_shot_fallback", stage="object_shots", scene_id=scene_id,
+                    message=f"The shot writer found the scene unsuitable for 3D: {spec_data['unsuitable']}",
+                )
+                return None
+            spec = shot_planner.ShotSpec.model_validate(spec_data["spec"])
+            self.artifacts.write_json(Path("scenes") / scene_id / "object_shot.json",
+                                      spec.model_dump(mode="json"))
+            width, height = shot_planner.resolution(self.config.quality)
+            fps = shot_planner.output_fps(self.config.quality)
+            shot_dir = scene_dir / "object-shot"
+            # Generous: Blender's speed halves when Manim renders share the machine.
+            timeout = 600.0 + 3.0 * spec.frame_count()
+            async with self._object_render_limit:
+                shot = await self._task(
+                    f"render3d-{scene_id}", "object_render", scene_id,
+                    {"spec": spec.model_dump(mode="json"), "width": width, "height": height,
+                     "fps": fps, "scene3d": version},
+                    lambda: asyncio.to_thread(
+                        shot_planner.render_shot_payload, spec, shot_dir, width, height, fps,
+                        timeout,
+                    ),
+                    dependencies=[f"shotspec-{scene_id}"],
+                )
+            video = Path(shot["video"])
+            outcome = RenderOutcome(
+                safe=True, render_success=True, scene_class="ShotOverlay",
+                video_path=str(video), duration_seconds=float(shot["duration"]),
+            )
+            # Flag-only: findings reach visual_review.json; there is no 3D repair.
+            await self._visual_check(
+                generator, scene_id, outcome, "object", shot_dir, f"render3d-{scene_id}",
+            )
+            composed = await self._task(
+                f"compose-{scene_id}", "composition", scene_id,
+                {"video": _file_signature(video),
+                 "audio": _file_signature(Path(timed_scene.audio_path)),
+                 "object_shot": _hash_text(json.dumps(spec.model_dump(mode="json"), sort_keys=True))},
+                lambda: asyncio.to_thread(
+                    compose_scene, video, Path(timed_scene.audio_path),
+                    scene_dir / "final_with_narration.mp4",
+                    copy_video=True, timeout=max(300.0, 10.0 * duration),
+                ),
+                dependencies=[f"render3d-{scene_id}", f"tts-{scene_id}"],
+            )
+        except BudgetExceeded:
+            raise
+        except Exception as exc:
+            self.artifacts.event(
+                "object_shot_fallback", stage="object_shots", scene_id=scene_id,
+                message=f"The 3D shot failed; the scene is drawn in 2D instead. {str(exc)[:600]}",
+            )
+            return None
+        result.success = True
+        result.status = "OBJECT_SHOT_WITH_FINDINGS" if outcome.findings else "OBJECT_SHOT"
+        result.render_video_path = str(video)
+        result.final_video_path = str(composed)
+        result.audio_path = timed_scene.audio_path
+        result.findings = outcome.findings
+        self.artifacts.event(
+            "object_shot_rendered", stage="object_shots", scene_id=scene_id,
+            message=f"Rendered as a 3D {decision['prop']} shot ({duration:.1f}s).",
+            timings=shot.get("timings", {}),
+        )
+        return result
+
     def _check_notation(self, code: str, outcome: RenderOutcome) -> None:
         for message in notation_findings(code, self.directives):
             outcome.findings.append(VerificationFinding(
@@ -2760,6 +2976,10 @@ class PipelineV2:
             if cached is not None:
                 break
             cached = self.store.task_output(task_id, _input_hash(equivalent))
+        kept = False
+        if cached is None and _kept_task(task_id):
+            cached = self.store.successful_task_output(task_id)
+            kept = cached is not None
         if cached is None and task_id in REPLAN_TASKS:
             self._warn_replanning(task_id, stage, input_hash)
         self.store.upsert_task(task_id, stage, scene_id, input_hash, dependencies)
@@ -2767,7 +2987,9 @@ class PipelineV2:
         if cached is not None:
             self.artifacts.event(
                 "task_resumed", stage=stage, scene_id=scene_id, task_id=task_id,
-                message="Reused successful task output.", input_hash=input_hash,
+                message=(f"Kept successful task output although its inputs changed ({KEEP_TASKS_ENV})."
+                         if kept else "Reused successful task output."),
+                input_hash=input_hash,
                 dependencies=dependencies or [], worker=worker,
             )
             return cached

@@ -141,7 +141,18 @@ pdf2manim convert document.pdf --strict-keys
 
 # Bound external and local concurrency
 pdf2manim convert document.pdf --api-workers 4 --code-workers 3 --preview-workers 2 --render-workers 1
+
+# Show scenes about a drone's parts, rotors, control surfaces or attitude as lit 3D renders (needs Blender)
+pdf2manim convert document.pdf --object-shots auto --max-object-shots 6
 ```
+
+`--object-shots auto` (off by default) asks a model which scenes are about the physical craft and
+renders those as a Blender shot of a trusted quadcopter or fixed-wing model, with labels, captions and
+equations drawn by Manim on top. A scene whose visual contract is a derivation, plot or worked
+example stays 2D, and so does any 3D shot that fails to plan or render. The picks and the reasons
+for each are written to `object_shots.json` in the run folder. Blender is found through
+`PDF2MANIM_BLENDER`, then `PATH`. Rendering is serial and slow (about 0.3 to 1 s per frame at
+1080p), so a run is capped at 480 s of 3D.
 
 The default 12-scene ceiling keeps short lessons concise. `--max-scenes` is only a ceiling;
 `--min-scenes` is the hard scene floor. If the lesson model returns fewer scenes than that floor,

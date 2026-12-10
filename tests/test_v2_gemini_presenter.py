@@ -932,3 +932,21 @@ def test_presenter_problems_name_every_planned_bridge_kept_off_camera():
         "to turn to Part 2."
     )
     assert not presenter.is_template_text(TRANSITION)
+
+
+def test_a_male_persona_gets_male_pronouns_and_voice_and_the_default_prompt_is_unchanged():
+    from src.agents import gemini_presenter as omni
+
+    default = omni.GeminiOmniPresenter.__new__(omni.GeminiOmniPresenter)
+    default.persona, default.reference_image = omni.DEFAULT_PERSONA, None
+    text = default._prompt("Hi.")
+    assert "; she faces the camera" in text and "She speaks" in text and "Her lips match her speech." in text
+    assert "natural female voice" in text
+
+    male = omni.GeminiOmniPresenter.__new__(omni.GeminiOmniPresenter)
+    male.persona, male.reference_image = omni.resolve_persona("male"), None
+    text = male._prompt("Hi.")
+    assert male.persona == omni.MALE_PERSONA
+    assert "; he faces the camera" in text and "He speaks" in text and "His lips match his speech." in text
+    assert "natural male voice" in text and "female" not in text and " she " not in text
+    assert not omni.is_male(omni.DEFAULT_PERSONA)

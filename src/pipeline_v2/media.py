@@ -32,6 +32,11 @@ _AUDIO_ARGS = ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
 _VIDEO_ARGS = ["-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p"]
 # Windows caps a command line near 32k characters; long graphs go to a file.
 _INLINE_FILTER_LIMIT = 6000
+# The join's time limit catches a hung ffmpeg; it must not cap a long video.
+# Re-encoding 26 minutes of 1080p60 on a power-throttled, shared machine ran
+# at 0.45x real time (Dec 2026), so the limit grows with the joined length.
+JOIN_TIMEOUT_FLOOR_SECONDS = 900
+JOIN_SECONDS_PER_VIDEO_SECOND = 4.0
 
 
 def speech_level_filter(source: Path) -> str:
@@ -56,11 +61,16 @@ def speech_level_filter(source: Path) -> str:
     )
 
 
-def compose_scene(video: Path, audio: Path, output: Path) -> Path:
+def compose_scene(
+    video: Path, audio: Path, output: Path, *, copy_video: bool = False, timeout: float = 300,
+) -> Path:
     """Merge a render with its narration without ever clipping the narration.
 
     Narration longer than the animation holds the last frame; an animation
     longer than the narration gets trailing silence instead of being cut.
+    ``copy_video`` keeps an already-encoded picture as it is when no frame has
+    to be held (a 3D shot is cut to its narration's length): a second encode
+    of a long 1080p shot outran the timeout on a busy machine.
     """
     output.parent.mkdir(parents=True, exist_ok=True)
     video_seconds = _stream_seconds(video, "video")
@@ -74,13 +84,14 @@ def compose_scene(video: Path, audio: Path, output: Path) -> Path:
         elif gap < 0:
             audio_filter += f",apad=whole_dur={video_seconds:.3f}"
     # Unknown durations: no filter and no -shortest, so the longer stream wins.
+    video_args = ["-c:v", "copy"] if copy_video and not video_filter else _VIDEO_ARGS
     command = [
         get_ffmpeg(), "-y", "-i", str(video), "-i", str(audio),
         "-map", "0:v:0", "-map", "1:a:0",
         *(["-vf", video_filter] if video_filter else []),
-        "-af", audio_filter, *_VIDEO_ARGS, *_AUDIO_ARGS, str(output),
+        "-af", audio_filter, *video_args, *_AUDIO_ARGS, str(output),
     ]
-    _run(command, 300, "scene composition")
+    _run(command, timeout, "scene composition")
     return output.resolve()
 
 
@@ -149,9 +160,11 @@ def concatenate(
     width, height = _even(width or 1280), _even(height or 720)
     rate = f"{fps or 30.0:g}"
     chains: list[str] = []
+    joined_seconds = 0.0
     for index, info in enumerate(infos):
         video_seconds = info.video.duration or info.duration or 0.0
         audio_seconds = (info.audio.duration or 0.0) if info.audio is not None else 0.0
+        joined_seconds += max(video_seconds, audio_seconds)
         # The concat filter gives each segment the longer of its two streams;
         # a picture shorter than its sound would leave a timestamp gap and make
         # the joined file variable-rate. Hold the last frame for the difference.
@@ -187,15 +200,18 @@ def concatenate(
         "-map", "[v]", "-map", "[a]", "-r", rate, *_VIDEO_ARGS, *_AUDIO_ARGS,
         "-movflags", "+faststart", str(output),
     ]
+    timeout = max(
+        JOIN_TIMEOUT_FLOOR_SECONDS, math.ceil(joined_seconds * JOIN_SECONDS_PER_VIDEO_SECOND)
+    )
     if len(graph) <= _INLINE_FILTER_LIMIT:
-        _run([get_ffmpeg(), "-y", *inputs, "-filter_complex", graph, *encode], 900, "final concatenation")
+        _run([get_ffmpeg(), "-y", *inputs, "-filter_complex", graph, *encode], timeout, "final concatenation")
         return output.resolve()
     script = output.parent / "concat_filter.txt"
     script.write_text(graph, encoding="utf-8")
     try:
         _run(
             [get_ffmpeg(), "-y", *inputs, "-/filter_complex", str(script), *encode],
-            900, "final concatenation",
+            timeout, "final concatenation",
         )
     except RuntimeError as exc:
         # ffmpeg before 7 has no "-/option" file syntax, only the script
@@ -204,7 +220,7 @@ def concatenate(
             raise
         _run(
             [get_ffmpeg(), "-y", *inputs, "-filter_complex_script", str(script), *encode],
-            900, "final concatenation",
+            timeout, "final concatenation",
         )
     return output.resolve()
 

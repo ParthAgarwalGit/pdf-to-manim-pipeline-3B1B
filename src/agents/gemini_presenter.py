@@ -62,6 +62,22 @@ DEFAULT_PERSONA = (
     "and glasses, wearing a navy blazer over a plain gray t-shirt"
 )
 VOICE = "a warm, clear, natural female voice with a neutral accent and an unhurried, conversational pace"
+MALE_PERSONA = (
+    "a friendly fictional university lecturer, a man in his forties with short dark hair "
+    "and a neatly trimmed beard, wearing a navy blazer over a plain gray t-shirt"
+)
+# Words that make a worded persona a man, so the prompt's pronouns and voice follow it.
+_MALE_WORDS = re.compile(r"\b(man|male|gentleman|he|him|his)\b", re.IGNORECASE)
+
+
+def resolve_persona(persona: str) -> str:
+    """The persona text to prompt with: ``"male"`` is shorthand for MALE_PERSONA."""
+
+    return MALE_PERSONA if persona.strip().lower() == "male" else persona
+
+
+def is_male(persona: str) -> bool:
+    return bool(_MALE_WORDS.search(persona))
 # Near-black so cuts to and from Manim scenes (black background) are not jarring.
 BACKGROUND = "a plain, near-black studio background (hex #0B0B0B), evenly lit, with no visible props"
 
@@ -263,7 +279,7 @@ class GeminiOmniPresenter:
             # Without a timeout one stalled request hung a whole render for hours.
             client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=REQUEST_TIMEOUT_MS))
         self.client = client
-        self.persona = persona or DEFAULT_PERSONA
+        self.persona = resolve_persona(persona or DEFAULT_PERSONA)
         # A prebuilt Gemini voice (e.g. "Sulafat"): the presenter then speaks in
         # the narration's voice. None keeps Omni's own voice (legacy behaviour).
         self.voice = voice or None
@@ -312,14 +328,18 @@ class GeminiOmniPresenter:
     # ── internals ───────────────────────────────────────────────────────
 
     def _prompt(self, text: str, strict: bool = False) -> str:
+        male = is_male(self.persona)
+        she, her = ("he", "his") if male else ("she", "her")
         who = (
-            "The same woman as in the reference image" if self.reference_image else f"{self.persona[0].upper()}{self.persona[1:]}"
+            f"The same {'man' if male else 'woman'} as in the reference image"
+            if self.reference_image else f"{self.persona[0].upper()}{self.persona[1:]}"
         )
+        voice = VOICE.replace("female", "male") if male else VOICE
         prompt = (
-            f"{who}, in front of {BACKGROUND}. Medium close-up, static camera; she faces the camera "
-            "with small, natural hand gestures. She speaks directly to the camera in "
-            f"{VOICE} and says exactly these words, nothing more and nothing less: \"{text}\" "
-            "Her lips match her speech. No music, no other sounds, no on-screen text or captions."
+            f"{who}, in front of {BACKGROUND}. Medium close-up, static camera; {she} faces the camera "
+            f"with small, natural hand gestures. {she.capitalize()} speaks directly to the camera in "
+            f"{voice} and says exactly these words, nothing more and nothing less: \"{text}\" "
+            f"{her.capitalize()} lips match {her} speech. No music, no other sounds, no on-screen text or captions."
         )
         if strict:
             prompt += " Say every word of the quoted text, in order, without adding or skipping anything."
