@@ -533,7 +533,7 @@ def build_fixed_wing(body: bpy.types.Object) -> dict:
     wing_mat = mat("wing", "shell", color="#E4E7EB")
     surface = mat("control", color=ACCENT_CW, roughness=0.38, emission=ACCENT_CW)
     metal, dark_metal = mat("metal", "metal"), mat("dark_metal", "dark_metal")
-    graphite, blade = mat("graphite", "graphite"), mat("prop", "prop")
+    blade = mat("prop", "prop")
     servo = mat("servo", color="#2F6FB0", roughness=0.4)
 
     # fuselage pod and tail boom (the x-ray shell)
