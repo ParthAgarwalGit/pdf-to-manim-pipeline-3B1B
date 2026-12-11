@@ -139,6 +139,20 @@ export function NewVideoForm({ status }: { status: StudioStatus | null }) {
         current = { job: created.job, upload: created.upload, issuedAt: Date.now(), uploaded: false, linkExpired: false };
         setPending(current);
       }
+      if (!current.uploaded && from) {
+        // A retry. The failed PUT may have stored the file before the connection dropped,
+        // and storage refuses a second PUT to the same path, so check by submitting first.
+        setStep({ kind: 'submitting' });
+        try {
+          const job = await submitJob(current.job.id);
+          saveJobId(job.id);
+          setStep({ kind: 'opening' });
+          router.push(`/jobs/${job.id}`);
+          return;
+        } catch (err) {
+          if (!(err instanceof UploadError && err.status === 0)) throw err; // 0: the PDF isn't there yet
+        }
+      }
       if (!current.uploaded) {
         setStep({ kind: 'uploading', progress: 0 });
         const ctrl = new AbortController();
