@@ -39,6 +39,8 @@ export interface PutConstraints {
   contentType: string;
   maxBytes: number;
   validForMs: number;
+  /** False: the PUT fails when the file already exists (signed into the URL). */
+  allowOverwrite: boolean;
 }
 
 export interface Files {

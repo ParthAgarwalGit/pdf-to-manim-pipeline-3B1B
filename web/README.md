@@ -18,7 +18,8 @@ With `STORE=fs` (the default outside production when no cloud env is set):
 
 - Job state lives in `web/.data/db.json` (`DATA_DIR` overrides). It is gitignored.
 - Files live in `web/.data/files/jobs/<id>/`. They are served by `/api/dev-files/...` through
-  HMAC-signed, expiring URLs. That route answers 404 unless the fs driver is active.
+  HMAC-signed, expiring URLs. That route answers 404 unless the fs driver is active, and
+  always in a production build (`NODE_ENV=production`).
 - Access is fail-closed even in dev: without `ACCESS_CODE`/`ACCESS_CODE_SHA256`, protected
   routes answer 503.
 
@@ -59,7 +60,13 @@ with `upload.headers` → `POST /api/jobs/:id/submit`.
   `getSessionFromRequest(req)`.
 - **Errors.** Every error is `{error: "<sentence>"}` with a 4xx/5xx status.
 - **Queue position.** `queuePosition` is 1-based (1 = next to run).
-- **Media URLs.** `GET /api/jobs/:id` returns presigned media URLs (6 h) only for `done`
-  jobs. Each call signs fresh URLs, so don't poll finished jobs.
+- **Media URLs.** `GET /api/jobs/:id` returns presigned media URLs (valid 6 h) only for
+  `done` jobs. They are signed once and reused for 5 h, so every URL handed out has at least
+  1 h left. Repeat calls are cheap, but there is still no need to poll finished jobs.
+- **PDF upload is once only.** `upload.url` never replaces a PDF that is already there: a
+  second PUT fails (409 on the dev route, an error from Blob). If a PUT may have landed
+  before a retry, call `submit`; it checks that the file is there.
+- **Queue slots.** A cancelled upload keeps its slot (`MAX_QUEUED`) until its upload URL
+  expires, 1 h after create.
 - **Worker routes on finished jobs.** Progress, upload, complete and fail answer 409
   `This job is not running.` for a job that is no longer running.

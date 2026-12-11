@@ -27,6 +27,8 @@ import {
 
 export const UPLOAD_URL_MS = HOUR_MS; // presigned PUT lifetime; also how long `uploading` counts
 export const MEDIA_URL_MS = 6 * HOUR_MS;
+/** Signed media URLs are reused for 5 h, so a URL handed out still has ≥ 1 h to run. */
+export const MEDIA_CACHE_S = 5 * 60 * 60;
 export const PDF_URL_MS = 2 * HOUR_MS;
 export const ONLINE_WINDOW_MS = 150_000;
 export const MAX_LIST_IDS = 50;
@@ -38,6 +40,12 @@ const notRunning = () => new HttpError(409, 'This job is not running.');
 const inputPath = (id: string) => blobPath(id, 'input.pdf');
 const videoPath = (id: string) => blobPath(id, 'video.mp4');
 const posterPath = (id: string) => blobPath(id, 'poster.jpg');
+const mediaKey = (id: string) => `media:${id}`;
+
+export interface MediaUrls {
+  videoUrl: string;
+  posterUrl: string | null;
+}
 
 /** Every `:id` route: an id that is not a well-formed job id is simply not found. */
 export function requireJobId(id: string): string {
@@ -72,16 +80,16 @@ export async function createJob(
   if (bytes > maxPdfBytes()) throw new HttpError(413, `The PDF is larger than ${l.maxPdfMb} MB.`);
 
   const now = Date.now();
-  const [queued, uploading] = await Promise.all([
-    b.store.zCard('queue'),
-    b.store.zCount('uploading', now - UPLOAD_URL_MS, Infinity),
-  ]);
-  if (queued + uploading >= l.maxQueued) {
+  const id = newJobId();
+  // Reserve the slot before anything else, in one atomic step with the queue-full check, so
+  // parallel creates cannot all pass the check. The slot is held until submit moves the job to
+  // `queue`, or until its upload URL dies (UPLOAD_URL_MS): a cancelled upload keeps holding it.
+  if (!(await b.store.reserveUpload(id, now, now - UPLOAD_URL_MS, l.maxQueued))) {
     throw new HttpError(429, 'The queue is full right now. Please try again later.');
   }
 
   const job: Job = {
-    id: newJobId(),
+    id,
     title: titleFromFileName(fileName),
     createdAt: iso(now),
     pdfBytes: bytes,
@@ -103,12 +111,16 @@ export async function createJob(
     expiresAt: null,
   };
   await b.store.putJob(job);
-  await b.store.zAdd('uploading', job.id, now);
+  // input.pdf is never overwritten: once a PDF is in place, the URL cannot swap it for another.
   const upload = await b.files.presignPut(
     inputPath(job.id),
-    { contentType: CONTENT_TYPES['input.pdf'], maxBytes: maxPdfBytes(), validForMs: UPLOAD_URL_MS },
+    { contentType: CONTENT_TYPES['input.pdf'], maxBytes: maxPdfBytes(), validForMs: UPLOAD_URL_MS, allowOverwrite: false },
     base,
   );
+  // The URL outlives a cancel or a finished job, so a PDF can still land after the job let go
+  // of its input. Track every URL until it dies; housekeeping then removes what was left behind.
+  // Scored after signing, so the score is never earlier than the URL's own expiry.
+  await b.store.zAdd('uploads', id, Date.now() + UPLOAD_URL_MS);
   return { job, upload };
 }
 
@@ -128,8 +140,9 @@ export async function submitJob(b: Backend, id: string): Promise<Job> {
   );
   if (!res) throw notFound();
   if (!res.changed) throw new HttpError(409, 'This job is not waiting for an upload.');
-  await b.store.zRem('uploading', id);
+  // Into `queue` before out of `uploading`: the job must never briefly hold no slot at all.
   await b.store.zAdd('queue', id, Date.parse(res.job.createdAt));
+  await b.store.zRem('uploading', id);
   return res.job;
 }
 
@@ -137,22 +150,32 @@ export async function getJobView(
   b: Backend,
   id: string,
   base: string,
-): Promise<{ job: Job; queuePosition: number | null; media: { videoUrl: string; posterUrl: string | null } | null }> {
+): Promise<{ job: Job; queuePosition: number | null; media: MediaUrls | null }> {
   const job = await loadJob(b, id);
   let queuePosition: number | null = null;
   if (job.status === 'queued') {
     const idx = (await b.store.zRange('queue')).indexOf(id);
     queuePosition = idx >= 0 ? idx + 1 : null;
   }
-  let media = null;
-  if (job.status === 'done' && job.video) {
-    const [videoUrl, posterUrl] = await Promise.all([
-      b.files.presignGet(videoPath(id), MEDIA_URL_MS, base),
-      job.video.poster ? b.files.presignGet(posterPath(id), MEDIA_URL_MS, base) : Promise.resolve(null),
-    ]);
-    media = { videoUrl, posterUrl };
-  }
+  const media = job.status === 'done' && job.video ? await mediaUrls(b, job, base) : null;
   return { job, queuePosition, media };
+}
+
+/** A done job's signed media URLs, signed once per MEDIA_CACHE_S rather than on every poll. */
+async function mediaUrls(b: Backend, job: Job, base: string): Promise<MediaUrls> {
+  const key = mediaKey(job.id);
+  const raw = await b.store.getCached(key);
+  if (raw !== null) {
+    const hit = JSON.parse(raw) as MediaUrls & { base: string };
+    // The fs driver's URLs are absolute on `base`; a request from another origin re-signs.
+    if (hit.base === base) return { videoUrl: hit.videoUrl, posterUrl: hit.posterUrl };
+  }
+  const [videoUrl, posterUrl] = await Promise.all([
+    b.files.presignGet(videoPath(job.id), MEDIA_URL_MS, base),
+    job.video?.poster ? b.files.presignGet(posterPath(job.id), MEDIA_URL_MS, base) : Promise.resolve(null),
+  ]);
+  await b.store.setCached(key, JSON.stringify({ base, videoUrl, posterUrl }), MEDIA_CACHE_S);
+  return { videoUrl, posterUrl };
 }
 
 /** `ids` is the raw comma-separated query value; unknown or malformed ids are skipped. */
@@ -170,7 +193,8 @@ export async function cancelJob(b: Backend, id: string): Promise<Job> {
     if (job.status === 'uploading') {
       const res = await b.store.updateJob(id, (j) => (j.status === 'uploading' ? cancelled(j, now) : null));
       if (res?.changed) {
-        await b.store.zRem('uploading', id);
+        // It stays in `uploading`: its upload URL lives on, so it keeps its queue slot until the
+        // URL dies and housekeeping drops the entry (else create + cancel would bypass the limit).
         await b.files.del([inputPath(id)]);
         return res.job;
       }
@@ -217,8 +241,16 @@ export async function claimJob(
 ): Promise<{ job: Job | null; pdfUrl: string | null }> {
   const now = Date.now();
   await storeHeartbeat(b, report);
-  if (await b.store.setMarker(`hk:${istDay(now)}`, HK_MARKER_TTL_S)) {
-    await housekeeping(b, now);
+  const marker = `hk:${istDay(now)}`;
+  if (await b.store.setMarker(marker, HK_MARKER_TTL_S)) {
+    try {
+      await housekeeping(b, now);
+    } catch (err) {
+      // Give the day back so the next claim retries (each step is safe to redo), and still
+      // answer this claim: a storage hiccup in housekeeping must not stop the worker.
+      console.error('[studio] housekeeping failed; the next claim retries it', err);
+      await b.store.clearMarker(marker).catch((e: unknown) => console.error('[studio] could not clear the housekeeping marker', e));
+    }
   }
   const ids = await b.store.zRange('queue');
   if (ids.length === 0) return { job: null, pdfUrl: null };
@@ -259,10 +291,14 @@ export async function claimJob(
 }
 
 /**
- * Expire done jobs past expiresAt (delete their video/poster, keep the record), and cancel
- * uploads whose PUT URL died without a submit. Run from claim at most once per IST day.
+ * Expire done jobs past expiresAt (delete their video/poster, keep the record), cancel uploads
+ * whose PUT URL died without a submit, and delete input PDFs that landed through an input URL
+ * after its job stopped needing them. Run from claim until it succeeds once per IST day.
  */
-export async function housekeeping(b: Backend, now: number = Date.now()): Promise<{ expired: string[]; abandoned: string[] }> {
+export async function housekeeping(
+  b: Backend,
+  now: number = Date.now(),
+): Promise<{ expired: string[]; abandoned: string[]; swept: string[] }> {
   const expired: string[] = [];
   for (const id of await b.store.zRangeByScore('expiring', -Infinity, now)) {
     const res = await b.store.updateJob(id, (j) =>
@@ -272,6 +308,7 @@ export async function housekeeping(b: Backend, now: number = Date.now()): Promis
     );
     if (res && !res.changed && res.job.status === 'done') continue; // not due after all
     await b.files.del([videoPath(id), posterPath(id)]);
+    await b.store.delCached(mediaKey(id));
     await b.store.zRem('expiring', id);
     if (res?.changed) expired.push(id);
   }
@@ -287,7 +324,17 @@ export async function housekeeping(b: Backend, now: number = Date.now()): Promis
     }
     await b.store.zRem('uploading', id);
   }
-  return { expired, abandoned };
+
+  // Input URLs that have died. Nothing can be PUT through them any more, so an input.pdf whose
+  // job is not queued or running (cancelled, finished, gone) is an orphan: delete it, in one
+  // batch, before dropping the entries (a failed delete is retried on the next run). Runs after
+  // the loop above, so an upload abandoned just now is already cancelled.
+  const dead = await b.store.zRangeByScore('uploads', -Infinity, now);
+  const deadJobs = dead.length > 0 ? await b.store.getJobs(dead) : [];
+  const swept = dead.filter((_, i) => deadJobs[i]?.status !== 'queued' && deadJobs[i]?.status !== 'running');
+  if (swept.length > 0) await b.files.del(swept.map(inputPath));
+  for (const id of dead) await b.store.zRem('uploads', id);
+  return { expired, abandoned, swept };
 }
 
 export async function runningJobs(b: Backend): Promise<Job[]> {
@@ -345,7 +392,12 @@ export async function workerUploadUrl(b: Backend, id: string, body: Record<strin
   const job = await loadJob(b, id);
   if (job.status !== 'running') throw notRunning();
   const name = kind === 'video' ? 'video.mp4' : 'poster.jpg';
-  return b.files.presignPut(blobPath(id, name), { contentType: CONTENT_TYPES[name], maxBytes: cap, validForMs: HOUR_MS }, base);
+  // Worker-only (bearer token) and redone on a retry, so these may replace an earlier upload.
+  return b.files.presignPut(
+    blobPath(id, name),
+    { contentType: CONTENT_TYPES[name], maxBytes: cap, validForMs: HOUR_MS, allowOverwrite: true },
+    base,
+  );
 }
 
 function parseReport(v: unknown): Job['report'] {

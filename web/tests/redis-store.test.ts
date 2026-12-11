@@ -6,8 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Backend } from '@/lib/backend';
 import { blobPath, type Files, type PresignedPut } from '@/lib/files/types';
 import { HttpError } from '@/lib/http';
-import { cancelJob, claimJob, completeJob, createJob, reportProgress, submitJob } from '@/lib/jobs';
-import { CAS_SCRIPT, type RedisClient, RedisStore } from '@/lib/store/redis';
+import { cancelJob, claimJob, completeJob, createJob, getJobView, reportProgress, submitJob } from '@/lib/jobs';
+import { CAS_SCRIPT, INCR_SCRIPT, type RedisClient, RedisStore, RESERVE_SCRIPT } from '@/lib/store/redis';
 import { istDay } from '@/lib/time';
 import type { Job } from '@/lib/types';
 import { BRIEF, DEEP, freshEnv, workerReport } from './helpers';
@@ -22,6 +22,16 @@ class FakeRedis implements RedisClient {
   readonly sets = new Map<string, Set<string>>();
   /** Test hook: runs once right before the next EVAL (to simulate a concurrent writer). */
   beforeNextEval: (() => void) | null = null;
+  /** Test hook: how many more commands reach Redis before the connection drops (null = never). */
+  failAfter: number | null = null;
+
+  private hit(command: string): void {
+    if (this.failAfter !== null) {
+      if (this.failAfter <= 0) throw new Error('fake redis: connection lost');
+      this.failAfter--;
+    }
+    this.calls.push(command);
+  }
 
   private str(key: string): string | null {
     const e = this.strings.get(key);
@@ -60,12 +70,12 @@ class FakeRedis implements RedisClient {
   }
 
   async get<TData>(key: string): Promise<TData | null> {
-    this.calls.push('get');
+    this.hit('get');
     return this.str(key) as TData | null;
   }
 
   async set<TData>(key: string, value: TData, opts?: SetOpts): Promise<'OK' | TData | null> {
-    this.calls.push('set');
+    this.hit('set');
     const o = (opts ?? {}) as { nx?: boolean; ex?: number };
     if (o.nx && this.str(key) !== null) return null;
     const expiresAt = o.ex ? Date.now() + o.ex * 1000 : null;
@@ -73,18 +83,38 @@ class FakeRedis implements RedisClient {
     return 'OK';
   }
 
+  async del(...args: Parameters<Redis['del']>): Promise<number> {
+    this.hit('del');
+    let n = 0;
+    for (const k of args as string[]) if (this.str(k) !== null && this.strings.delete(k)) n++;
+    return n;
+  }
+
   async mget<TData extends unknown[]>(...args: Parameters<Redis['mget']>): Promise<TData> {
-    this.calls.push('mget');
+    this.hit('mget');
     const keys = (Array.isArray(args[0]) ? args[0] : args) as string[];
     return keys.map((k) => this.str(k)) as TData;
   }
 
   async eval<TArgs extends unknown[], TData = unknown>(script: string, keys: string[], args: TArgs): Promise<TData> {
-    this.calls.push('eval');
-    if (script !== CAS_SCRIPT) throw new Error('unexpected script');
+    this.hit('eval');
     const hook = this.beforeNextEval;
     this.beforeNextEval = null;
     hook?.();
+    if (script === INCR_SCRIPT) {
+      const cur = this.str(keys[0]);
+      const n = Number(cur ?? 0) + 1;
+      const kept = cur === null ? null : this.strings.get(keys[0])!.expiresAt;
+      this.strings.set(keys[0], { value: String(n), expiresAt: n === 1 ? Date.now() + Number(args[0]) * 1000 : kept });
+      return n as TData;
+    }
+    if (script === RESERVE_SCRIPT) {
+      const [member, score, liveSince, max] = args as unknown as [string, number, number, number];
+      if (this.z(keys[0]).size + this.sorted(keys[1], Number(liveSince)).length >= Number(max)) return 0 as TData;
+      this.z(keys[1]).set(member, Number(score));
+      return 1 as TData;
+    }
+    if (script !== CAS_SCRIPT) throw new Error('unexpected script');
     const [expected, next] = args as unknown as [string, string];
     if (this.str(keys[0]) !== expected) return 0 as TData;
     this.strings.set(keys[0], { value: next, expiresAt: null });
@@ -92,7 +122,7 @@ class FakeRedis implements RedisClient {
   }
 
   async zadd(...args: Parameters<Redis['zadd']>): Promise<number | null> {
-    this.calls.push('zadd');
+    this.hit('zadd');
     const [key, sm] = args as [string, { score: number; member: string }];
     const z = this.z(key);
     const added = z.has(sm.member) ? 0 : 1;
@@ -101,14 +131,14 @@ class FakeRedis implements RedisClient {
   }
 
   async zrem<TData>(key: string, ...members: TData[]): Promise<number> {
-    this.calls.push('zrem');
+    this.hit('zrem');
     let n = 0;
     for (const m of members) if (this.z(key).delete(String(m))) n++;
     return n;
   }
 
   async zrange<TData extends unknown[]>(...args: Parameters<Redis['zrange']>): Promise<TData> {
-    this.calls.push('zrange');
+    this.hit('zrange');
     const [key, min, max, opts] = args as [string, unknown, unknown, { byScore?: boolean } | undefined];
     if (opts?.byScore) return this.sorted(key, FakeRedis.score(min), FakeRedis.score(max)) as TData;
     const all = this.sorted(key);
@@ -118,18 +148,18 @@ class FakeRedis implements RedisClient {
   }
 
   async zcount(...args: Parameters<Redis['zcount']>): Promise<number> {
-    this.calls.push('zcount');
+    this.hit('zcount');
     const [key, min, max] = args;
     return this.sorted(key, FakeRedis.score(min), FakeRedis.score(max)).length;
   }
 
   async zcard(key: string): Promise<number> {
-    this.calls.push('zcard');
+    this.hit('zcard');
     return this.z(key).size;
   }
 
   async sadd<TData>(key: string, member: TData, ...members: TData[]): Promise<number> {
-    this.calls.push('sadd');
+    this.hit('sadd');
     let n = 0;
     for (const m of [member, ...members]) {
       if (!this.s(key).has(String(m))) n++;
@@ -139,19 +169,21 @@ class FakeRedis implements RedisClient {
   }
 
   async srem<TData>(key: string, ...members: TData[]): Promise<number> {
-    this.calls.push('srem');
+    this.hit('srem');
     let n = 0;
     for (const m of members) if (this.s(key).delete(String(m))) n++;
     return n;
   }
 
   async smembers<TData extends unknown[] = string[]>(key: string): Promise<TData> {
-    this.calls.push('smembers');
+    this.hit('smembers');
     return [...this.s(key)] as TData;
   }
 
+  // INCR and EXPIRE: the driver no longer sends these (INCR_SCRIPT does both in one EVAL); they
+  // stay so the dropped-connection test below can also run against the old two-command version.
   async incr(key: string): Promise<number> {
-    this.calls.push('incr');
+    this.hit('incr');
     const e = this.strings.get(key);
     const n = Number(this.str(key) ?? 0) + 1;
     this.strings.set(key, { value: String(n), expiresAt: e && this.str(key) !== null ? e.expiresAt : null });
@@ -159,7 +191,7 @@ class FakeRedis implements RedisClient {
   }
 
   async expire(...args: Parameters<Redis['expire']>): Promise<0 | 1> {
-    this.calls.push('expire');
+    this.hit('expire');
     const [key, seconds] = args;
     const e = this.strings.get(key);
     if (!e) return 0;
@@ -198,7 +230,10 @@ beforeEach(() => {
   files = new MemFiles();
   b = { kind: 'cloud', store: new RedisStore(redis), files };
 });
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
 
 async function queued(options = BRIEF): Promise<Job> {
   const { job } = await createJob(b, { fileName: 'x.pdf', bytes: 100, options }, BASE);
@@ -285,6 +320,16 @@ describe('6. redis driver', () => {
     expect(job.status).toBe('uploading');
   });
 
+  it('MAX_QUEUED+3 parallel creates: the check and the reservation are one EVAL, so exactly MAX_QUEUED win', async () => {
+    freshEnv({ MAX_QUEUED: '3' });
+    const results = await Promise.allSettled(
+      Array.from({ length: 3 + 3 }, (_, i) => createJob(b, { fileName: `p${i}.pdf`, bytes: 10, options: BRIEF }, BASE)),
+    );
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(3);
+    expect(results.filter((r) => r.status === 'rejected').map((r) => (r.reason as HttpError).status)).toEqual([429, 429, 429]);
+    expect(redis.z('uploading').size).toBe(3);
+  });
+
   it('housekeeping is gated by hk:<IST day> (SET NX EX) and expires due videos', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-07-01T12:00:00+05:30'));
@@ -299,6 +344,12 @@ describe('6. redis driver', () => {
       report: { runStatus: 'SUCCESS', scenesTotal: 2, scenesOk: 2, message: null },
     });
     expect(redis.z('expiring').get(job.id)).toBe(Date.parse(done.expiresAt!));
+    const view = await getJobView(b, job.id, BASE);
+    expect(view.media).toEqual({
+      videoUrl: `mem://jobs/${job.id}/video.mp4?get`,
+      posterUrl: `mem://jobs/${job.id}/poster.jpg?get`,
+    });
+    expect(redis.strings.get(`media:${job.id}`)?.expiresAt).toBe(Date.now() + 5 * 3600 * 1000);
 
     vi.setSystemTime(new Date('2026-07-15T12:00:01+05:30'));
     redis.calls.length = 0;
@@ -310,11 +361,37 @@ describe('6. redis driver', () => {
     expect((await b.store.getJob(job.id))?.status).toBe('expired');
     expect(files.sizes.size).toBe(0);
     expect(redis.z('expiring').size).toBe(0);
+    expect(redis.z('uploads').size).toBe(0); // its input URL died long ago: swept
+    expect(redis.strings.has(`media:${job.id}`)).toBe(false);
 
     // Same IST day again: the marker exists, so no housekeeping commands run.
     redis.calls.length = 0;
     await claimJob(b, workerReport(), 30, BASE);
     expect(redis.calls).toEqual(['set', 'set', 'zrange']);
+  });
+
+  it('a housekeeping run that throws is retried by the next claim, and the claim still answers', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-07-01T12:00:00+05:30'));
+    const job = await queued();
+    await claimJob(b, workerReport(), 30, BASE);
+    files.sizes.set(blobPath(job.id, 'video.mp4'), 64);
+    const video = { bytes: 64, seconds: 10, width: 1280, height: 720 };
+    await completeJob(b, job.id, { costUsd: 1, video, poster: false, report: null });
+
+    vi.setSystemTime(new Date('2026-07-15T12:00:01+05:30')); // the video is due
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(files, 'del').mockRejectedValueOnce(new Error('blob: service unavailable'));
+    expect(await claimJob(b, workerReport(), 30, BASE)).toEqual({ job: null, pdfUrl: null });
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('housekeeping failed'), expect.any(Error));
+    expect(files.sizes.has(blobPath(job.id, 'video.mp4'))).toBe(true);
+    expect(redis.strings.has(`hk:${istDay()}`)).toBe(false); // the day was given back
+
+    await claimJob(b, workerReport(), 30, BASE);
+    expect(files.sizes.size).toBe(0);
+    expect((await b.store.getJob(job.id))?.status).toBe('expired');
+    expect(redis.z('expiring').size).toBe(0);
+    expect(redis.strings.has(`hk:${istDay()}`)).toBe(true);
   });
 
   it('rate-limit counters expire with their window', async () => {
@@ -325,5 +402,16 @@ describe('6. redis driver', () => {
     expect(await b.store.getCounter('rl:x')).toBe(2);
     vi.setSystemTime(new Date('2026-08-01T00:15:01Z'));
     expect(await b.store.getCounter('rl:x')).toBe(0);
+  });
+
+  it('a counter keeps its window when the connection drops mid-increment', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-08-02T00:00:00Z'));
+    redis.failAfter = 1; // one command reaches Redis, then the connection drops
+    await b.store.incrCounter('rl:y', 900).catch(() => {});
+    redis.failAfter = null;
+    expect(await b.store.incrCounter('rl:y', 900)).toBe(2);
+    vi.setSystemTime(new Date('2026-08-02T00:15:01Z'));
+    expect(await b.store.getCounter('rl:y')).toBe(0);
   });
 });

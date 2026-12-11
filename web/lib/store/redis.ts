@@ -1,18 +1,21 @@
 // redis driver (Upstash REST). Keys:
 //   job:<id>     JSON string per job
 //   queue        ZSET, score createdAtMs (queued jobs)
-//   uploading    ZSET, score createdAtMs (jobs waiting for their PDF; counted for 1 h)
+//   uploading    ZSET, score createdAtMs (jobs waiting for their PDF, or cancelled while waiting;
+//                counted for 1 h)
 //   running      SET of running job ids
 //   worker       JSON WorkerState (heartbeat)
 //   expiring     ZSET, score expiresAtMs (done jobs with a video)
-//   <counter>    INCR + EXPIRE (rate limits)
-//   <marker>     SET NX EX (housekeeping, once per IST day)
+//   uploads      ZSET, score = URL expiry (every input.pdf PUT URL issued; housekeeping sweeps)
+//   <counter>    INCR + EXPIRE in one script (rate limits)
+//   <marker>     SET NX EX (housekeeping, once per IST day; DEL after a failed run)
+//   <cached>     SET EX (media:<id>: a done job's signed media URLs)
 
 import { Redis } from '@upstash/redis';
 import type { Job, WorkerState } from '../types';
 import type { Store, UpdateResult, ZSetName } from './types';
 
-/** Only the client methods this driver uses — the unit tests' in-memory fake implements exactly these. */
+/** Only the client methods this driver uses — the unit tests' in-memory fake implements these. */
 export type RedisClient = Pick<
   Redis,
   | 'get'
@@ -27,13 +30,23 @@ export type RedisClient = Pick<
   | 'sadd'
   | 'srem'
   | 'smembers'
-  | 'incr'
-  | 'expire'
+  | 'del'
 >;
 
 /** Compare-and-set: write ARGV[2] only if the key still holds ARGV[1]. */
 export const CAS_SCRIPT =
   "if redis.call('GET', KEYS[1]) == ARGV[1] then redis.call('SET', KEYS[1], ARGV[2]) return 1 end return 0";
+
+/** INCR, and start the window (EXPIRE ARGV[1]) when the key is new. One script, so a dropped
+ *  connection between the two can never leave a counter that never expires. */
+export const INCR_SCRIPT =
+  "local n = redis.call('INCR', KEYS[1]) if n == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end return n";
+
+/** Queue-full check and slot reservation in one step. KEYS: queue, uploading. ARGV: id, score,
+ *  liveSince, max. ZADD the id to `uploading` only while queue + live uploading < max. */
+export const RESERVE_SCRIPT =
+  "if redis.call('ZCARD', KEYS[1]) + redis.call('ZCOUNT', KEYS[2], ARGV[3], '+inf') >= tonumber(ARGV[4]) then return 0 end " +
+  "redis.call('ZADD', KEYS[2], ARGV[2], ARGV[1]) return 1";
 
 const CAS_ATTEMPTS = 8;
 
@@ -111,6 +124,15 @@ export class RedisStore implements Store {
     return this.r.zcard(set);
   }
 
+  async reserveUpload(id: string, score: number, liveSince: number, max: number): Promise<boolean> {
+    const res = await this.r.eval<[string, number, number, number], number>(
+      RESERVE_SCRIPT,
+      ['queue', 'uploading'],
+      [id, score, liveSince, max],
+    );
+    return Number(res) === 1;
+  }
+
   async runningAdd(id: string): Promise<void> {
     await this.r.sadd('running', id);
   }
@@ -133,9 +155,7 @@ export class RedisStore implements Store {
   }
 
   async incrCounter(key: string, ttlSeconds: number): Promise<number> {
-    const n = await this.r.incr(key);
-    if (n === 1) await this.r.expire(key, ttlSeconds);
-    return n;
+    return Number(await this.r.eval<[number], number>(INCR_SCRIPT, [key], [ttlSeconds]));
   }
 
   async getCounter(key: string): Promise<number> {
@@ -147,5 +167,21 @@ export class RedisStore implements Store {
   async setMarker(key: string, ttlSeconds: number): Promise<boolean> {
     const res = await this.r.set(key, '1', { nx: true, ex: ttlSeconds });
     return res === 'OK';
+  }
+
+  async clearMarker(key: string): Promise<void> {
+    await this.r.del(key);
+  }
+
+  getCached(key: string): Promise<string | null> {
+    return this.r.get<string>(key);
+  }
+
+  async setCached(key: string, value: string, ttlSeconds: number): Promise<void> {
+    await this.r.set(key, value, { ex: ttlSeconds });
+  }
+
+  async delCached(key: string): Promise<void> {
+    await this.r.del(key);
   }
 }
