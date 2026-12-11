@@ -1,4 +1,4 @@
-// Access code, the `studio` session cookie, the worker bearer token and the failed-code rate
+// Access code, the `studio` session cookie, the worker bearer token and the code-attempt rate
 // limit. Everything fails closed: with no access env (dev included) protected routes answer 503.
 
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
@@ -140,11 +140,12 @@ function rateKey(req: Request): string {
   return `rl:code:${createHash('sha256').update(clientIp(req)).digest('hex').slice(0, 32)}`;
 }
 
-/** True once an IP has used up its failed attempts for the window. */
-export async function codeAttemptsExhausted(store: Store, req: Request): Promise<boolean> {
-  return (await store.getCounter(rateKey(req))) >= MAX_FAILED_CODES;
-}
-
-export async function recordFailedCode(store: Store, req: Request): Promise<void> {
-  await store.incrCounter(rateKey(req), FAILED_CODE_WINDOW_S);
+/**
+ * Take one code attempt for this IP; false once the window's MAX_FAILED_CODES are used up. The
+ * counter is incremented (atomically) before any code is checked, so concurrent attempts each
+ * get their own count and at most MAX_FAILED_CODES of them are ever checked. A correct code
+ * uses up an attempt too; nothing is given back.
+ */
+export async function takeCodeAttempt(store: Store, req: Request): Promise<boolean> {
+  return (await store.incrCounter(rateKey(req), FAILED_CODE_WINDOW_S)) <= MAX_FAILED_CODES;
 }

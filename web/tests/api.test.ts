@@ -1,5 +1,7 @@
 // Route handlers end to end on the fs drivers (temp data dir per test).
 
+import { writeFileSync } from 'node:fs';
+import path from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getBackend } from '@/lib/backend';
 import type { Job } from '@/lib/types';
@@ -25,6 +27,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 afterAll(() => removeTempDirs());
 
@@ -180,6 +183,28 @@ describe('1. full happy path', () => {
     expect(status.limits).toEqual({ maxPdfMb: 40, briefBudgetUsd: 4, deepBudgetUsd: 30, retentionDays: 14 });
   });
 
+  it('signs a done job\'s media URLs once and reuses them for 5 h', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-05-02T10:00:00Z'));
+    const user = userApi(await session());
+    const worker = workerApi();
+    const job = await queuedJob(user);
+    await worker.claim(30);
+    await finishJob(worker, job.id, false);
+
+    const sign = vi.spyOn(getBackend().files, 'presignGet');
+    const first = await body(await user.get(job.id));
+    const second = await body(await user.get(job.id));
+    expect(sign).toHaveBeenCalledTimes(1);
+    expect(first.media).toEqual({ videoUrl: expect.stringContaining('/video.mp4?'), posterUrl: null });
+    expect(second.media).toEqual(first.media);
+
+    vi.setSystemTime(new Date('2026-05-02T15:00:01Z')); // the cached URLs would have < 1 h left
+    const third = await body(await user.get(job.id));
+    expect(sign).toHaveBeenCalledTimes(2);
+    expect(third.media.videoUrl).not.toBe(first.media.videoUrl);
+  });
+
   it('reports the worker offline after 150 s without a heartbeat', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-05-01T10:00:00Z'));
@@ -285,6 +310,13 @@ describe('4. auth and validation', () => {
     expect((await login(`  ${ACCESS()}  `, '198.51.100.2')).res.status).toBe(200);
   });
 
+  it('20 concurrent wrong codes: at most 8 are checked, the rest get 429', async () => {
+    const results = await Promise.all(Array.from({ length: 20 }, () => login('wrong code', '203.0.113.9')));
+    const statuses = results.map((r) => r.res.status);
+    expect(statuses.filter((s) => s === 401)).toHaveLength(8);
+    expect(statuses.filter((s) => s === 429)).toHaveLength(12);
+  });
+
   it('protected routes need a valid session', async () => {
     expect((await userApi(undefined).status()).status).toBe(401);
     expect((await userApi('v1.99999999999999.forged').status()).status).toBe(401);
@@ -367,6 +399,31 @@ describe('4. auth and validation', () => {
     expect(await body(full)).toEqual({ error: expect.any(String) });
   });
 
+  it('create + cancel ×(MAX_QUEUED+1): a cancelled upload holds its slot until its URL dies', async () => {
+    freshEnv({ MAX_QUEUED: '3' });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-06-10T10:00:00Z'));
+    const user = userApi(await session());
+    for (let i = 0; i < 3; i++) {
+      const created = await user.create({ fileName: `${i}.pdf`, bytes: 10, options: BRIEF });
+      expect(created.status).toBe(201);
+      expect((await body(await user.cancel((await body(created)).job.id))).job.status).toBe('cancelled');
+    }
+    expect((await user.create({ fileName: 'x.pdf', bytes: 10, options: BRIEF })).status).toBe(429);
+    vi.setSystemTime(new Date('2026-06-10T11:00:01Z')); // the cancelled uploads' URLs have died
+    expect((await user.create({ fileName: 'y.pdf', bytes: 10, options: BRIEF })).status).toBe(201);
+  });
+
+  it('MAX_QUEUED+3 parallel creates: exactly MAX_QUEUED get a slot', async () => {
+    const user = userApi(await session());
+    const results = await Promise.all(
+      Array.from({ length: 8 + 3 }, (_, i) => user.create({ fileName: `${i}.pdf`, bytes: 10, options: BRIEF })),
+    );
+    const statuses = results.map((r) => r.status);
+    expect(statuses.filter((s) => s === 201)).toHaveLength(8);
+    expect(statuses.filter((s) => s === 429)).toHaveLength(3);
+  });
+
   it('submit before upload → 409; complete without a video blob → 409', async () => {
     const user = userApi(await session());
     const { job } = await body(await user.create({ fileName: 'a.pdf', bytes: 10, options: BRIEF }));
@@ -405,6 +462,39 @@ describe('4. auth and validation', () => {
     // STORE=cloud without its env → 503
     freshEnv({ STORE: 'cloud' });
     expect((await workerApi().claim(30)).status).toBe(503);
+  });
+
+  it('dev-files answers 404 in production even with STORE=fs', async () => {
+    const user = userApi(await session());
+    const { upload } = await body(await user.create({ fileName: 'a.pdf', bytes: PDF_BYTES.length, options: BRIEF }));
+    vi.stubEnv('NODE_ENV', 'production');
+    try {
+      expect((await devFetch(upload.url, { method: 'PUT', headers: upload.headers, body: PDF_BYTES })).status).toBe(404);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect((await devFetch(upload.url, { method: 'PUT', headers: upload.headers, body: PDF_BYTES })).status).toBe(200);
+  });
+
+  it('dev-files never replaces an input.pdf (like Blob allowOverwrite:false); worker uploads may be redone', async () => {
+    const user = userApi(await session());
+    const { upload } = await body(await user.create({ fileName: 'a.pdf', bytes: PDF_BYTES.length, options: BRIEF }));
+    expect(upload.url).toContain('ow=0');
+    expect((await devFetch(upload.url, { method: 'PUT', headers: upload.headers, body: PDF_BYTES })).status).toBe(200);
+    const again = await devFetch(upload.url, { method: 'PUT', headers: upload.headers, body: PDF_BYTES });
+    expect(again.status).toBe(409);
+    expect(await body(again)).toEqual({ error: expect.any(String) });
+    // the overwrite flag is signed: flipping it breaks the signature
+    const flipped = upload.url.replace('ow=0', 'ow=1');
+    expect((await devFetch(flipped, { method: 'PUT', headers: upload.headers, body: PDF_BYTES })).status).toBe(403);
+
+    const job = await queuedJob(user, BRIEF, 'b.pdf');
+    const worker = workerApi();
+    await worker.claim(30);
+    const v = await body(await worker.upload(job.id, { kind: 'video', bytes: MP4_BYTES.length }));
+    for (let i = 0; i < 2; i++) {
+      expect((await devFetch(v.url, { method: 'PUT', headers: v.headers, body: MP4_BYTES })).status).toBe(200);
+    }
   });
 
   it('dev-files rejects tampered signatures, oversize uploads and other paths', async () => {
@@ -471,6 +561,38 @@ describe('5. housekeeping', () => {
     const view = await body(await user.get(job.id));
     expect(view.job.status).toBe('cancelled');
     expect(view.job.message).toBe('The upload was not submitted in time.');
+  });
+
+  it('deletes a PDF PUT through a cancelled job\'s old upload URL once that URL has died', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-04-05T10:00:00+05:30'));
+    const user = userApi(await session());
+    const files = getBackend().files;
+    const { job, upload } = await body(await user.create({ fileName: 'a.pdf', bytes: PDF_BYTES.length, options: BRIEF }));
+    const put = () => devFetch(upload.url, { method: 'PUT', headers: upload.headers, body: PDF_BYTES });
+    const input = `jobs/${job.id}/input.pdf`;
+    expect((await put()).status).toBe(200);
+    expect((await user.submit(job.id)).status).toBe(200);
+    const kept = await queuedJob(user, DEEP, 'kept.pdf'); // still queued when its URL dies
+
+    expect((await body(await user.cancel(job.id))).job.status).toBe('cancelled');
+    expect(await files.head(input)).toBeNull();
+    expect((await put()).status).toBe(200); // the old URL still works for its last minutes
+    expect(await files.head(input)).not.toBeNull();
+
+    vi.setSystemTime(new Date('2026-04-05T11:00:01+05:30')); // both upload URLs have died
+    expect((await put()).status).toBe(403);
+    expect(await body(await workerApi().claim(3))).toEqual({ job: null, pdfUrl: null }); // runs housekeeping
+    expect(await files.head(input)).toBeNull();
+    expect(await files.head(`jobs/${kept.id}/input.pdf`)).not.toBeNull();
+  });
+
+  it('reads a db.json written before the uploads set existed', async () => {
+    const dir = freshEnv();
+    const old = { jobs: {}, zsets: { queue: {}, uploading: {}, expiring: {} }, running: [], worker: null, counters: {}, markers: {} };
+    writeFileSync(path.join(dir, 'db.json'), JSON.stringify(old));
+    const user = userApi(await session());
+    expect((await user.create({ fileName: 'a.pdf', bytes: 10, options: BRIEF })).status).toBe(201);
   });
 });
 

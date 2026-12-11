@@ -4,8 +4,11 @@
 
 import type { Job, WorkerState } from '../types';
 
-/** Sorted sets. queue/uploading: score = createdAtMs; expiring: score = expiresAtMs. */
-export type ZSetName = 'queue' | 'uploading' | 'expiring';
+/**
+ * Sorted sets. queue/uploading: score = createdAtMs; expiring: score = expiresAtMs;
+ * uploads: every input.pdf PUT URL ever issued (member = job id), score = the URL's expiry.
+ */
+export type ZSetName = 'queue' | 'uploading' | 'expiring' | 'uploads';
 
 export interface UpdateResult {
   job: Job;
@@ -38,6 +41,12 @@ export interface Store {
   /** Count of members with min <= score <= max. */
   zCount(set: ZSetName, min: number, max: number): Promise<number>;
   zCard(set: ZSetName): Promise<number>;
+  /**
+   * The queue-full check and the slot reservation as one atomic step: add `id` to `uploading`
+   * (score `score`) only if `queue` plus the `uploading` entries scored >= `liveSince` number
+   * fewer than `max`. True when the slot was taken.
+   */
+  reserveUpload(id: string, score: number, liveSince: number, max: number): Promise<boolean>;
 
   /** The SET of running job ids. */
   runningAdd(id: string): Promise<void>;
@@ -53,4 +62,11 @@ export interface Store {
 
   /** SET NX EX: true only for the first caller while the marker lives. */
   setMarker(key: string, ttlSeconds: number): Promise<boolean>;
+  /** Delete a marker, so the next setMarker succeeds again. */
+  clearMarker(key: string): Promise<void>;
+
+  /** A cached string value (SET EX); null when missing or expired. */
+  getCached(key: string): Promise<string | null>;
+  setCached(key: string, value: string, ttlSeconds: number): Promise<void>;
+  delCached(key: string): Promise<void>;
 }

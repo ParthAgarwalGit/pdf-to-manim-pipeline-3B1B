@@ -14,16 +14,18 @@ interface Db {
   worker: WorkerState | null;
   counters: Record<string, { n: number; expiresAt: number }>;
   markers: Record<string, number>; // key → expiresAtMs
+  cache: Record<string, { value: string; expiresAt: number }>;
 }
 
 function emptyDb(): Db {
   return {
     jobs: {},
-    zsets: { queue: {}, uploading: {}, expiring: {} },
+    zsets: { queue: {}, uploading: {}, expiring: {}, uploads: {} },
     running: [],
     worker: null,
     counters: {},
     markers: {},
+    cache: {},
   };
 }
 
@@ -45,7 +47,10 @@ export class FsStore implements Store {
   private async load(): Promise<Db> {
     try {
       const text = await fsp.readFile(this.file, 'utf8');
-      return { ...emptyDb(), ...(JSON.parse(text) as Partial<Db>) };
+      const db = JSON.parse(text) as Partial<Db>;
+      const empty = emptyDb();
+      // A db.json from an older version may lack newer sets (e.g. `uploads`): start them empty.
+      return { ...empty, ...db, zsets: { ...empty.zsets, ...db.zsets } };
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return emptyDb();
       throw err;
@@ -135,6 +140,15 @@ export class FsStore implements Store {
     return this.tx((db) => ({ value: Object.keys(db.zsets[set]).length }));
   }
 
+  reserveUpload(id: string, score: number, liveSince: number, max: number) {
+    return this.tx((db) => {
+      const live = Object.values(db.zsets.uploading).filter((s) => s >= liveSince).length;
+      if (Object.keys(db.zsets.queue).length + live >= max) return { value: false };
+      db.zsets.uploading[id] = score;
+      return { value: true, write: true };
+    });
+  }
+
   runningAdd(id: string) {
     return this.tx((db) => {
       if (db.running.includes(id)) return { value: undefined };
@@ -194,6 +208,38 @@ export class FsStore implements Store {
       db.markers[key] = now + ttlSeconds * 1000;
       for (const [k, e] of Object.entries(db.markers)) if (e <= now) delete db.markers[k];
       return { value: true, write: true };
+    });
+  }
+
+  clearMarker(key: string) {
+    return this.tx((db) => {
+      if (!(key in db.markers)) return { value: undefined };
+      delete db.markers[key];
+      return { value: undefined, write: true };
+    });
+  }
+
+  getCached(key: string) {
+    return this.tx((db) => {
+      const e = db.cache[key];
+      return { value: e && e.expiresAt > Date.now() ? e.value : null };
+    });
+  }
+
+  setCached(key: string, value: string, ttlSeconds: number) {
+    return this.tx((db) => {
+      const now = Date.now();
+      db.cache[key] = { value, expiresAt: now + ttlSeconds * 1000 };
+      for (const [k, e] of Object.entries(db.cache)) if (e.expiresAt <= now) delete db.cache[k];
+      return { value: undefined, write: true };
+    });
+  }
+
+  delCached(key: string) {
+    return this.tx((db) => {
+      if (!(key in db.cache)) return { value: undefined };
+      delete db.cache[key];
+      return { value: undefined, write: true };
     });
   }
 }

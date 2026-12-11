@@ -29,13 +29,16 @@ export class BlobFiles implements Files {
       allowedContentTypes,
       maximumSizeInBytes,
     });
+    // Every upload option is passed explicitly so it is part of the URL's signature; the SDK's
+    // defaults could otherwise change under us.
     const { presignedUrl } = await presignUrl(token, {
       operation: 'put',
       pathname,
       validUntil,
       allowedContentTypes,
       maximumSizeInBytes,
-      allowOverwrite: true,
+      allowOverwrite: c.allowOverwrite,
+      addRandomSuffix: false,
       access: 'private',
     });
     return {

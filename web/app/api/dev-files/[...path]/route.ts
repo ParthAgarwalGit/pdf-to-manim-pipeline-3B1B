@@ -13,6 +13,8 @@ import { parseRange } from '@/lib/range';
 type Ctx = { params: Promise<{ path: string[] }> };
 
 async function devFiles(ctx: Ctx): Promise<{ files: FsFiles; pathname: string }> {
+  // Never served by a production build, whatever STORE says.
+  if (process.env.NODE_ENV === 'production') throw new HttpError(404, 'Not found.');
   const b = tryBackend();
   if (!b || b.kind !== 'fs' || !(b.files instanceof FsFiles)) throw new HttpError(404, 'Not found.');
   const pathname = ((await ctx.params).path ?? []).join('/');
@@ -23,7 +25,7 @@ async function devFiles(ctx: Ctx): Promise<{ files: FsFiles; pathname: string }>
 export async function PUT(req: Request, ctx: Ctx) {
   return handle(async () => {
     const { files, pathname } = await devFiles(ctx);
-    const { contentType, maxBytes } = await files.verify('PUT', pathname, new URL(req.url).searchParams);
+    const { contentType, maxBytes, allowOverwrite } = await files.verify('PUT', pathname, new URL(req.url).searchParams);
     const sent = (req.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
     if (sent !== contentType) throw new HttpError(415, `The upload must be sent as ${contentType}.`);
     const declared = req.headers.get('content-length');
@@ -31,7 +33,7 @@ export async function PUT(req: Request, ctx: Ctx) {
       throw new HttpError(413, 'The file is larger than this upload allows.');
     }
     if (!req.body) throw new HttpError(400, 'The upload is empty.');
-    const size = await files.writeStream(pathname, req.body, maxBytes);
+    const size = await files.writeStream(pathname, req.body, maxBytes, allowOverwrite);
     return json({ pathname, size });
   });
 }
