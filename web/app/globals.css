@@ -1,0 +1,222 @@
+@import "tailwindcss";
+
+/* pdf2manim Studio: a dark, precise palette with Manim's own accent colours. */
+:root {
+  --bg: #0b0c10;
+  --surface: #12141a;
+  --surface-2: #181b23;
+  --border: #262a35;
+  --border-strong: #363b49;
+  --text: #eceef3;
+  --muted: #9aa1b2;
+  --faint: #6b7183; /* decoration and large text only: below AA for small text */
+
+  --blue: #58c4dd;
+  --blue-hover: #7dd3e7;
+  --teal: #5cd0b3;
+  --green: #83c167;
+  --yellow: #f7d96f;
+  --gold: #f0ac5f;
+  --red: #fc6255;
+  --purple: #9a72ac;
+
+  color-scheme: dark;
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-fg: var(--text);
+  --color-muted: var(--muted);
+  --color-faint: var(--faint);
+
+  --color-blue: var(--blue);
+  --color-blue-hover: var(--blue-hover);
+  --color-teal: var(--teal);
+  --color-green: var(--green);
+  --color-yellow: var(--yellow);
+  --color-gold: var(--gold);
+  --color-red: var(--red);
+  --color-purple: var(--purple);
+
+  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+
+@layer base {
+  html {
+    background: var(--bg);
+    color: var(--text);
+    scroll-behavior: smooth;
+  }
+
+  body {
+    font-family: var(--font-sans);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--blue);
+    outline-offset: 2px;
+  }
+
+  ::selection {
+    background: color-mix(in srgb, var(--blue) 35%, transparent);
+  }
+
+  [id] {
+    scroll-margin-top: 5rem;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    html {
+      scroll-behavior: auto;
+    }
+  }
+}
+
+/* A faint coordinate grid, faded out from the centre. Behind the hero and the studio header. */
+.grid-backdrop {
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(to right, rgb(236 238 243 / 0.045) 1px, transparent 1px),
+    linear-gradient(to bottom, rgb(236 238 243 / 0.045) 1px, transparent 1px);
+  background-size: 48px 48px;
+  background-position: center top;
+  mask-image: radial-gradient(ellipse 75% 70% at 50% 30%, #000 20%, transparent 78%);
+}
+
+/* Reserved-but-unspent budget in the meter. */
+.hatch {
+  background-image: repeating-linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--blue) 55%, transparent) 0 3px,
+    transparent 3px 6px
+  );
+}
+
+/* A status dot with a soft ring that pulses outward. */
+.pulse-dot {
+  position: relative;
+}
+
+.pulse-dot::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  background: currentColor;
+  animation: pulse-ring 1.8s ease-out infinite;
+}
+
+@keyframes pulse-ring {
+  0% {
+    transform: scale(1);
+    opacity: 0.55;
+  }
+  100% {
+    transform: scale(2.6);
+    opacity: 0;
+  }
+}
+
+/* The PhaseStepper's current step. */
+.step-current {
+  animation: step-glow 2s ease-in-out infinite;
+}
+
+@keyframes step-glow {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--blue) 45%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 5px color-mix(in srgb, var(--blue) 0%, transparent);
+  }
+}
+
+/* An indeterminate progress bar. */
+.progress-indeterminate {
+  animation: progress-slide 1.4s ease-in-out infinite;
+}
+
+@keyframes progress-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(250%);
+  }
+}
+
+/* ---- Hero animation, in the style of Manim's Create -------------------------------------- */
+/* Paths use pathLength="1", so dash lengths are fractions of the path. */
+
+.m-draw {
+  stroke-dasharray: 1 1.1;
+  stroke-dashoffset: 1.01;
+  animation: m-draw var(--dur, 1s) cubic-bezier(0.65, 0, 0.35, 1) var(--delay, 0s) forwards;
+}
+
+@keyframes m-draw {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.m-fade {
+  opacity: 0;
+  animation: m-fade var(--dur, 0.6s) ease-out var(--delay, 0s) forwards;
+}
+
+@keyframes m-fade {
+  to {
+    opacity: 1;
+  }
+}
+
+/* A dot that rides the curve: one near-zero dash with a round cap, moved by the dash offset. */
+.m-dot {
+  stroke-dasharray: 0.0001 2;
+  stroke-dashoffset: 0;
+  opacity: 0;
+  animation:
+    m-fade 0.25s ease-out var(--delay, 0s) forwards,
+    m-travel var(--dur, 2s) cubic-bezier(0.45, 0, 0.55, 1) var(--delay, 0s) forwards;
+}
+
+@keyframes m-travel {
+  to {
+    stroke-dashoffset: -0.9999;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .m-draw,
+  .m-fade,
+  .m-dot {
+    animation: none;
+  }
+  .m-draw {
+    stroke-dashoffset: 0;
+  }
+  .m-fade,
+  .m-dot {
+    opacity: 1;
+  }
+  .m-dot {
+    stroke-dashoffset: -0.9999;
+  }
+  .pulse-dot::after,
+  .step-current,
+  .progress-indeterminate {
+    animation: none;
+  }
+  .pulse-dot::after {
+    opacity: 0;
+  }
+}
